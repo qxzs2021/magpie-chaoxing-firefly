@@ -518,8 +518,11 @@ async function toImageDataUrl(src, signal) {
   return `data:image/jpeg;base64,${s}`;
 }
 
+const UPLOAD_CACHE = new Map();
 async function uploadOneImage(session, botId, appId, src, signal) {
   const dataUrl = await toImageDataUrl(src, signal);
+  const hit = UPLOAD_CACHE.get(dataUrl);
+  if (hit) return { ...hit, previewImage: dataUrl };
   const form = new URLSearchParams({
     base64String: dataUrl,
     app_id: String(appId),
@@ -545,13 +548,16 @@ async function uploadOneImage(session, botId, appId, src, signal) {
   let meta;
   try { meta = JSON.parse(txt); } catch { throw new Error(`上传图片返回非 JSON：${txt.slice(0, 120)}`); }
   if (!meta || !meta.picUrl) throw new Error(`上传图片失败：${txt.slice(0, 200)}`);
-  return {
+  const item = {
     uploadStatus: meta.status ? 0 : 2,
     objectId: String(meta.objectid || ""),
     name: String(meta.picUrl).split("/").pop(),
     picUrl: meta.picUrl,
     previewImage: dataUrl,
   };
+  if (UPLOAD_CACHE.size > 100) UPLOAD_CACHE.clear();
+  UPLOAD_CACHE.set(dataUrl, item);
+  return item;
 }
 
 async function uploadImages(session, botId, appId, sources, signal) {
@@ -578,21 +584,23 @@ function buildQuestion(messages, keepHistory) {
   const turns = norm.filter((m) => m.role === "user" || m.role === "assistant");
   if (turns.length === 0) return system;
 
-  const recent = turns.slice(-10);
-  let historyText = recent.map((m) => `${m.role === "user" ? "用户" : "助手"}：${m.content}`).join("\n");
-  while (historyText.length > 8000 && recent.length > 2) {
-    recent.shift();
-    recent.shift();
-    historyText = recent.map((m) => `${m.role === "user" ? "用户" : "助手"}：${m.content}`).join("\n");
+  let recent = turns.slice(-10);
+  // 最后一条是本轮 user 消息，单独放到【本轮问题】，避免与【对话记录】重复
+  let lastQ = recent.length && recent[recent.length - 1].role === "user" ? recent[recent.length - 1].content : "";
+  const prior = lastQ ? recent.slice(0, -1) : recent;
+  const fmt = (arr) => arr.map((m) => `${m.role === "user" ? "用户" : "助手"}：${m.content}`).join("\n");
+  let priorText = fmt(prior.slice(-8));
+  while (priorText.length > 8000 && prior.length > 2) {
+    prior.splice(0, 2);
+    priorText = fmt(prior);
   }
 
-  // 若只有一条用户消息且无 system，直接发原文最贴近原生体验
-  if (recent.length === 1 && recent[0].role === "user" && !system) return recent[0].content;
+  if (!priorText && !system) return lastQ || recent[recent.length - 1].content;
 
   const parts = [];
   if (system) parts.push(`【要求】${system}`);
-  if (historyText) parts.push(`【对话记录】\n${historyText}`);
-  parts.push("请结合以上对话记录回答最后一条用户消息。");
+  if (priorText) parts.push(`【此前对话记录（供参考）】\n${priorText}`);
+  parts.push(`【本轮问题】\n${lastQ || recent[recent.length - 1].content}`);
   return parts.join("\n\n");
 }
 
