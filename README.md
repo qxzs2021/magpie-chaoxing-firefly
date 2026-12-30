@@ -57,18 +57,22 @@ magpie plugin list
 - https://usemagpie.ai/p/github/qxzs2021/magpie-chaoxing-firefly
 - `magpie://plugin?name=github:qxzs2021/magpie-chaoxing-firefly`
 
-### 方式 3：在 Magpie 内搜索或 Unofficial 列表找到
+### 方式 3：在 Magpie 的「非官方（Unofficial）」列表中找到
 
-1. 打开 Magpie 窗口 → **插件（Plugins）→ 发现（Discover）**。
-2. 本仓库已在 GitHub 打上 `magpie-plugin` Topic，会出现在 **Unofficial / 非官方** 列表中（卡片名「学习通萤火虫对话AI」，带学习通图标和简介）。
-3. 也可以在搜索框输入 `github:qxzs2021/magpie-chaoxing-firefly` 或 `chaoxing-firefly` 查找添加。
+1. 打开 Magpie 窗口 → **插件（Plugins）→ 发现（Discover）→ Unofficial（非官方）**。
+2. 本仓库已在 GitHub 打上 `magpie-plugin` Topic 并附带 `package.json` 的 `magpie.icon` / `name` / `summary` 元数据，Magpie 同步 GitHub 列表（约每 10 分钟刷新一次）后会在这里展示卡片（「学习通萤火虫对话AI」，带学习通图标和简介）。
+3. 注意：Magpie 插件页顶部的**搜索框**搜的是 npm 包（不是 GitHub 仓库），因此纯 GitHub 安装请走「Unofficial 列表」「一键打开链接」或「`magpie plugin add` 命令」。
 
 ### 更新
 
-因为是从 GitHub 仓库直接安装（`index.mjs` 已提交在仓库根目录），Magpie 会对比远端分支提交检测更新。也可以在 **插件 → 已安装** 中打开 **自动更新**，或用命令：
+因为是从 GitHub 仓库直接安装（`index.mjs` 已提交在仓库根目录），非社区名单内的 GitHub 插件默认**不自动更新**。手动更新或开启自动更新：
 
 ```bash
+# 手动拉取最新版
 magpie plugin update
+
+# 可选：开启本插件的自动更新
+magpie plugin autoupdate github:qxzs2021/magpie-chaoxing-firefly on
 ```
 
 ## 🔐 登录
