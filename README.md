@@ -57,11 +57,12 @@ magpie plugin list
 - https://usemagpie.ai/p/github/qxzs2021/magpie-chaoxing-firefly
 - `magpie://plugin?name=github:qxzs2021/magpie-chaoxing-firefly`
 
-### 方式 3：在 Magpie 的「非官方（Unofficial）」列表中找到
+### 方式 3：在 Magpie 的「非官方插件 · GitHub」列表中找到
 
-1. 打开 Magpie 窗口 → **插件（Plugins）→ 发现（Discover）→ Unofficial（非官方）**。
-2. 本仓库已在 GitHub 打上 `magpie-plugin` Topic 并附带 `package.json` 的 `magpie.icon` / `name` / `summary` 元数据，Magpie 同步 GitHub 列表（约每 10 分钟刷新一次）后会在这里展示卡片（「学习通萤火虫对话AI」，带学习通图标和简介）。
-3. 注意：Magpie 插件页顶部的**搜索框**搜的是 npm 包（不是 GitHub 仓库），因此纯 GitHub 安装请走「Unofficial 列表」「一键打开链接」或「`magpie plugin add` 命令」。
+1. 打开 Magpie 窗口 → 左侧 **插件 → 发现**。
+2. 右上角 **「来源」** 下拉框选择 **「非官方插件 · GitHub」**（默认按「最热」排序时新仓库较靠后，可把「排序」切到按更新时间找）。
+3. 本仓库已打 GitHub Topic `magpie-plugin`，并带齐 `package.json` 的 `magpie.icon` / `name` / `summary` 元数据，会显示卡片（「学习通萤火虫对话AI」，带学习通图标和简介）。Magpie 本地列表缓存每约 10 分钟刷新一次。
+4. 注意：Magpie 插件页顶部的**搜索框**只搜 npm 包（结果分组标题就是「npm 上的插件」），不搜 GitHub 仓库。因此纯 GitHub 安装请走「非官方插件 · GitHub 列表」「一键打开链接」或「`magpie plugin add` 命令」。
 
 ### 更新
 
