@@ -59,7 +59,8 @@ test("provider.models returns static firefly model without network", async () =>
   const models = await hooks.provider.models({ models: {} }, { auth: null });
   assert.ok(models.firefly);
   assert.equal(models.firefly.name, "豆包 Seed 2.0 mini");
-  assert.deepEqual(models.firefly.modalities.input, ["text"]);
+  assert.deepEqual(models.firefly.modalities.input, ["text", "image"]);
+  assert.equal(models.firefly.attachment, true);
 });
 
 test("password login rejects empty username/password without network", async () => {

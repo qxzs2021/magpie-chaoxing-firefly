@@ -1,7 +1,7 @@
 {
   "name": "magpie-chaoxing-firefly",
-  "version": "1.0.0",
-  "description": "学习通萤火虫对话AI Magpie / OpenCode 供应商插件：支持账号密码登录与 Cookie 登录、自动续登录态、多账号与 OpenAI 兼容对话",
+  "version": "1.1.0",
+  "description": "学习通萤火虫对话AI Magpie / OpenCode 供应商插件：支持图文识题、账号密码登录与 Cookie 登录、自动续登录态、多账号与 OpenAI 兼容对话",
   "type": "module",
   "main": "./index.mjs",
   "exports": "./index.mjs",

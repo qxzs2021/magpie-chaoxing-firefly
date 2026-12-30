@@ -123,6 +123,29 @@ magpie plugin login chaoxing-firefly 1
 - 密码在提交给学习通登录接口前，使用与学习通官方网页端 `login.js` 一致的 AES-128-CBC（`key = iv = u2oh6Vu^HWe4_AES`、PKCS7、Base64）加密传输。
 - 插件只向学习通官方域名（`passport2.chaoxing.com`、`i.chaoxing.com`、`stat2-ans.chaoxing.com` 等）发起请求，不向任何第三方服务器发送凭据。
 
+
+## 图片识题示例（OpenAI 兼容请求）
+
+```python
+import base64
+from openai import OpenAI
+
+client = OpenAI(base_url="http://127.0.0.1:3425/v1", api_key="magpie")
+b64 = base64.b64encode(open("question.jpg", "rb").read()).decode()
+resp = client.chat.completions.create(
+    model="chaoxing-firefly/firefly",
+    messages=[{
+        "role": "user",
+        "content": [
+            {"type": "text", "text": "请解答图中的题目"},
+            {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64}"}},
+        ],
+    }],
+)
+print(resp.choices[0].message.content)
+```
+
+
 ## ⚙️ 插件选项
 
 在 Magpie 插件详情页的「插件选项」中修改，或用命令 `magpie plugin options`：
@@ -131,6 +154,7 @@ magpie plugin login chaoxing-firefly 1
 |---|---|---|
 | `auto_renew` | `true` | 上游返回登录态失效 / 429 时自动重新登录并重试一次 |
 | `keep_history` | `true` | 把 OpenAI 多轮 `messages` 拼入提问上下文，让 AI 记得前文 |
+- **图文识题（多模态图片输入）**：支持 OpenAI `image_url` 格式传入 base64 图片（`data:image/...`）、纯 base64 或图片 HTTP 链接（自动带浏览器 UA 下载防 403 防盗链），自动上传到超星云盘再连同 `uploadType:1` / `files` 发给萤火虫视觉模型；单次最多 3 张，纯图片不带文字时默认按「解读图片」处理。模型已声明 `attachment: true` 与 `modalities.input: ["text", "image"]`。
 | `append_follow_ups` | `false` | 在回复末尾附上萤火虫返回的推荐追问建议 |
 
 ## 🧠 模型信息

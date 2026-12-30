@@ -447,6 +447,121 @@ function textOfContent(c) {
   return c == null ? "" : String(c);
 }
 
+function textOnlyOfContent(c) {
+  if (typeof c === "string") return c;
+  if (Array.isArray(c)) {
+    return c
+      .filter((x) => x && (typeof x === "string" || x.type === "text" || typeof x.text === "string"))
+      .map((x) => (typeof x === "string" ? x : x.text || ""))
+      .join("");
+  }
+  return c == null ? "" : String(c);
+}
+
+function extractImageSources(c) {
+  const out = [];
+  const push = (s) => { if (typeof s === "string" && s.trim()) out.push(s.trim()); };
+  if (!c) return out;
+  if (typeof c === "string") {
+    const s = c.trim();
+    if (s.startsWith("data:image/") || s.startsWith("http://") || s.startsWith("https://")) out.push(s);
+    return out;
+  }
+  if (Array.isArray(c)) {
+    for (const item of c) out.push(...extractImageSources(item));
+    return out;
+  }
+  if (typeof c === "object") {
+    const iu = c.image_url;
+    if (iu && typeof iu === "object" && iu.url) push(iu.url);
+    else if (typeof iu === "string") push(iu);
+    if (c.type === "image") {
+      if (typeof c.url === "string") push(c.url);
+      else if (typeof c.image === "string") push(c.image);
+      const src = c.source;
+      if (src && typeof src === "object") {
+        if (src.data) push(`data:${src.media_type || "image/jpeg"};base64,${src.data}`);
+        else if (src.url) push(src.url);
+      } else if (typeof src === "string") push(src);
+    }
+    if (typeof c.url === "string" && !out.includes(c.url)) push(c.url);
+  }
+  return out;
+}
+
+function lastUserImageSources(messages, extraImages) {
+  const extra = extractImageSources(extraImages);
+  const list = Array.isArray(messages) ? messages : [];
+  for (let i = list.length - 1; i >= 0; i--) {
+    const m = list[i];
+    if (m && typeof m === "object" && m.role === "user") {
+      const imgs = extractImageSources(m.content);
+      if (imgs.length) return imgs.slice(0, 3);
+    }
+  }
+  return extra.slice(0, 3);
+}
+
+async function toImageDataUrl(src, signal) {
+  const s = String(src || "").trim();
+  if (s.startsWith("data:")) {
+    if (!s.includes(",")) throw new Error("非法的图片 data URL");
+    return s;
+  }
+  if (s.startsWith("http://") || s.startsWith("https://")) {
+    const r = await fetch(s, { signal, headers: { "User-Agent": UA, Accept: "image/avif,image/webp,image/apng,image/*,*/*;q=0.8" } });
+    if (!r.ok) throw new Error(`下载图片失败 HTTP ${r.status}`);
+    const mime = (r.headers.get("content-type") || "image/jpeg").split(";")[0].trim() || "image/jpeg";
+    const buf = Buffer.from(await r.arrayBuffer());
+    return `data:${mime};base64,${buf.toString("base64")}`;
+  }
+  return `data:image/jpeg;base64,${s}`;
+}
+
+async function uploadOneImage(session, botId, appId, src, signal) {
+  const dataUrl = await toImageDataUrl(src, signal);
+  const form = new URLSearchParams({
+    base64String: dataUrl,
+    app_id: String(appId),
+    type: "1",
+    bot_id: String(botId),
+    sdkFlag: "false",
+  });
+  const r = await fetch(`${BASE_URL}/bot/upload-img`, {
+    method: "POST",
+    headers: {
+      "User-Agent": UA,
+      Cookie: session.cookie || minimalTalkCookie(session.cookie),
+      "Content-Type": "application/x-www-form-urlencoded;charset=UTF-8",
+      Accept: "application/json, text/plain, */*",
+      Origin: "https://stat2-ans.chaoxing.com",
+      Referer: `https://stat2-ans.chaoxing.com/bot/index?app_id=${appId}&bot_id=${botId}`,
+    },
+    body: form.toString(),
+    signal,
+  });
+  const txt = await r.text();
+  if (!r.ok) throw new Error(`上传图片 HTTP ${r.status}：${txt.slice(0, 200)}`);
+  let meta;
+  try { meta = JSON.parse(txt); } catch { throw new Error(`上传图片返回非 JSON：${txt.slice(0, 120)}`); }
+  if (!meta || !meta.picUrl) throw new Error(`上传图片失败：${txt.slice(0, 200)}`);
+  return {
+    uploadStatus: meta.status ? 0 : 2,
+    objectId: String(meta.objectid || ""),
+    name: String(meta.picUrl).split("/").pop(),
+    picUrl: meta.picUrl,
+    previewImage: dataUrl,
+  };
+}
+
+async function uploadImages(session, botId, appId, sources, signal) {
+  const files = [];
+  for (const src of sources) {
+    files.push(await uploadOneImage(session, botId, appId, src, signal));
+  }
+  return files;
+}
+
 function buildQuestion(messages, keepHistory) {
   const norm = (Array.isArray(messages) ? messages : [])
     .filter((m) => m && typeof m === "object")
@@ -523,7 +638,7 @@ function minimalTalkCookie(cookie) {
   return String(cookie || "");
 }
 
-async function* streamUpstream({ session, botId, appId, question, signal }) {
+async function* streamUpstream({ session, botId, appId, question, files, signal }) {
   // 最小 URL 参数：cozeEnc / botId / userId / appId（缺任一返回 400，其余参数实测非必需）
   const qs = new URLSearchParams({
     cozeEnc: session.cozeEnc,
@@ -532,17 +647,20 @@ async function* streamUpstream({ session, botId, appId, question, signal }) {
     appId,
   });
   // 最小 body：JSON 数组，元素必须含 role + baseData；baseData 必须带全 userId / appId / botId
-  const msgBody = [
-    {
-      role: "user",
-      content: question,
-      baseData: {
-        userId: String(session.userId),
-        appId: String(appId),
-        botId: String(botId),
-      },
+  const userMsg = {
+    role: "user",
+    content: question,
+    baseData: {
+      userId: String(session.userId),
+      appId: String(appId),
+      botId: String(botId),
     },
-  ];
+  };
+  if (Array.isArray(files) && files.length) {
+    userMsg.uploadType = 1;
+    userMsg.files = files;
+  }
+  const msgBody = [userMsg];
 
   const r = await fetch(`${BASE_URL}/bot/talk-v1?${qs}`, {
     method: "POST",
@@ -676,7 +794,8 @@ function sseEncode(obj) {
 }
 
 async function runUpstream(session, ctxInfo, body, signal) {
-  const question = buildQuestion(body.messages, ctxInfo.keepHistory);
+  const imageSources = lastUserImageSources(body.messages, body.images);
+  const question = buildQuestion(body.messages, ctxInfo.keepHistory) || (imageSources.length ? "解读图片" : "");
   if (!question) {
     return { response: jsonError("messages 中没有可发送的内容", 400) };
   }
@@ -699,6 +818,15 @@ async function runUpstream(session, ctxInfo, body, signal) {
       }
     }
 
+    let files = null;
+    if (imageSources.length) {
+      try {
+        files = await uploadImages(session, botId, appId, imageSources, signal);
+      } catch (e) {
+        return { response: jsonError(`图片上传失败：${e.message || e}`, 502) };
+      }
+    }
+
     const model = body.model || "firefly";
     const stream = Boolean(body.stream);
     const rid = "chatcmpl-" + crypto.randomUUID().replace(/-/g, "").slice(0, 24);
@@ -709,7 +837,7 @@ async function runUpstream(session, ctxInfo, body, signal) {
     if (!stream) {
       let full = "";
       const follows = [];
-      const gen = streamUpstream({ session, botId, appId, question, signal });
+      const gen = streamUpstream({ session, botId, appId, question, files, signal });
       let last;
       while (true) {
         const n = await gen.next();
@@ -746,7 +874,7 @@ async function runUpstream(session, ctxInfo, body, signal) {
     }
 
     // 流式：需要先看第一个有效块确认没有权限失败再发 200 SSE 头
-    const gen = streamUpstream({ session, botId, appId, question, signal });
+    const gen = streamUpstream({ session, botId, appId, question, files, signal });
     const pending = [];
     let first = null;
     let retry = false;
@@ -852,12 +980,12 @@ export const ChaoxingFireflyPlugin = async (ctx) => {
     firefly: {
       id: "firefly",
       name: "豆包 Seed 2.0 mini",
-      attachment: false,
+      attachment: true,
       reasoning: false,
       tool_call: false,
       temperature: true,
       release_date: "2026-12-30",
-      modalities: { input: ["text"], output: ["text"] },
+      modalities: { input: ["text", "image"], output: ["text"] },
       limit: { context: 32768, output: 8192 },
     },
   });

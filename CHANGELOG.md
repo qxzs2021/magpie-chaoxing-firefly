@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.1.0 (2026-12-30)
+
+新增图文识题（多模态图片输入）。
+
+- 支持 OpenAI `image_url`（对象或字符串）、base64 data URL、纯 base64 以及 HTTP 图片链接输入，自动上传至超星云盘 `/stat2/bot/upload-img` 并以 `uploadType: 1` + `files` 发送给上游。
+- 支持纯图片提问（默认按「解读图片」处理）、最多 3 张图片、带浏览器 UA 下载外链图片避免防盗链 403。
+- 模型声明更新为 `attachment: true`、`modalities.input: ["text", "image"]`。
+
 ## 1.0.0 (2026-12-30)
 
 首次公开发布。
