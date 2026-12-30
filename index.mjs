@@ -798,18 +798,102 @@ function resolveToolName(name, allowedNames) {
   const lower = n.toLowerCase();
   const ci = allowedNames.find((x) => x.toLowerCase() === lower);
   if (ci) return ci;
+  // 唯一子串匹配（如 search -> web_search、shell -> pwsh_shell 之类）
+  if (lower.length >= 3) {
+    const sub = allowedNames.filter((x) => {
+      const xl = x.toLowerCase();
+      return xl.includes(lower) || lower.includes(xl);
+    });
+    if (sub.length === 1) return sub[0];
+  }
   return n;
 }
 
-function normalizeToolCallItems(obj) {
-  if (!obj || typeof obj !== "object") return [];
-  if (Array.isArray(obj.tool_calls)) return obj.tool_calls;
-  if (Array.isArray(obj)) return obj;
-  if (obj.name || obj.function?.name) {
-    if (obj.function) return [{ name: obj.function.name, arguments: obj.function.arguments }];
-    return [{ name: obj.name, arguments: obj.arguments ?? obj.args ?? obj.parameters ?? {} }];
+// 只给参数对象（漏写工具名）时，按客户端 tools 的参数名匹配推断工具名
+function inferToolNameFromArgs(obj, toolDefs) {
+  if (!obj || typeof obj !== "object" || Array.isArray(obj)) return "";
+  const keys = Object.keys(obj).filter((k) => obj[k] !== undefined && !["name", "type", "id", "arguments", "args", "parameters"].includes(k));
+  if (!keys.length || !Array.isArray(toolDefs) || !toolDefs.length) return "";
+  let best = null;
+  let bestScore = 0;
+  let tie = false;
+  for (const td of toolDefs) {
+    const props = (td.parameters && td.parameters.properties) || {};
+    const required = Array.isArray(td.parameters?.required) ? td.parameters.required : [];
+    const matched = keys.filter((k) => Object.prototype.hasOwnProperty.call(props, k));
+    if (!matched.length) continue;
+    // 要求的参数是否齐全；未知参数个数扣分
+    const missingRequired = required.filter((r) => !keys.includes(r)).length;
+    const unknown = keys.length - matched.length;
+    let score = matched.length * 10 - unknown * 6 - missingRequired * 5;
+    // 数组型参数（如 web_search 的 queries）完全匹配时略加权，避免与普通字符串参数混淆
+    for (const k of matched) {
+      const t = props[k] && props[k].type;
+      if ((t === "array" && Array.isArray(obj[k])) || (t === "string" && typeof obj[k] === "string")) score += 2;
+    }
+    if (score > bestScore) { bestScore = score; best = td.name; tie = false; }
+    else if (score === bestScore && best !== td.name) { tie = true; }
   }
+  return !tie && bestScore >= 4 ? best : "";
+}
+
+function normalizeToolCallItems(obj, toolDefs) {
+  if (obj == null) return [];
+  if (typeof obj === "string") return normalizeToolCallItems(parseToolCallString(obj, toolDefs), toolDefs);
+  if (typeof obj !== "object") return [];
+  if (Array.isArray(obj.tool_calls)) return obj.tool_calls.flatMap((x) => normalizeToolCallItems(x, toolDefs));
+  if (Array.isArray(obj)) return obj.flatMap((x) => normalizeToolCallItems(x, toolDefs));
+  if (obj.function && typeof obj.function === "object") {
+    return [{ name: obj.function.name, arguments: obj.function.arguments ?? {} }];
+  }
+  if (obj.name) {
+    const rest = {};
+    for (const [k, v] of Object.entries(obj)) {
+      if (!["name", "type", "id"].includes(k)) rest[k] = v;
+    }
+    let args = obj.arguments ?? obj.args ?? obj.parameters;
+    if (args === undefined) args = rest; // {"name":"web_search","queries":[...]} 平铺写法
+    return [{ name: obj.name, arguments: args }];
+  }
+  // 只有参数没有工具名：按 schema 推断
+  const inferred = inferToolNameFromArgs(obj, toolDefs);
+  if (inferred) return [{ name: inferred, arguments: obj }];
   return [];
+}
+
+function parseToolCallString(raw, toolDefs) {
+  const s = String(raw || "").trim().replace(/^```(?:json|xml)?\s*/i, "").replace(/```$/, "").trim();
+  if (!s) return null;
+  // 函数调用语法：name({...}) / name({key: val}) / name("参数值")
+  const fnMatch = s.match(/^([A-Za-z_][\w.-]*)\s*\(([\s\S]*)\)\s*$/);
+  if (fnMatch) {
+    const fname = fnMatch[1];
+    let argRaw = fnMatch[2].trim();
+    let args = {};
+    if (argRaw) {
+      const j = repairJsonObject(argRaw);
+      if (j && typeof j === "object" && !Array.isArray(j)) {
+        args = j;
+      } else {
+        // 纯字符串位置参数，比如 web_search("github 动漫项目")：填入该工具第一个参数
+        const unquoted = argRaw.replace(/^['"]|['"]$/g, "").trim();
+        const td = Array.isArray(toolDefs) ? toolDefs.find((t) => t.name === fname || t.name.toLowerCase() === fname.toLowerCase()) : null;
+        const props = (td?.parameters?.properties) || {};
+        const required = Array.isArray(td?.parameters?.required) ? td.parameters.required : [];
+        const firstKey = required[0] || Object.keys(props)[0] || "query";
+        const isArr = props[firstKey]?.type === "array";
+        args = { [firstKey]: isArr ? [unquoted] : unquoted };
+      }
+    }
+    return { name: fname, arguments: args };
+  }
+  const obj = repairJsonObject(s);
+  return obj || null;
+}
+
+function parseToolCallItemsFromRaw(raw, toolDefs) {
+  const obj = parseToolCallString(raw, toolDefs);
+  return normalizeToolCallItems(obj, toolDefs);
 }
 
 function decodeToolTags(text) {
@@ -829,6 +913,7 @@ function makeOpenAIToolCalls(items, allowedNames) {
     const rawName = fn.name || it?.name || "";
     const name = resolveToolName(rawName, allowedNames);
     if (!name) continue;
+    if (Array.isArray(allowedNames) && allowedNames.length && !allowedNames.includes(name)) continue;
     let args = fn.arguments ?? fn.args ?? fn.parameters ?? it?.arguments ?? {};
     if (typeof args !== "string") args = JSON.stringify(args ?? {});
     else {
@@ -854,7 +939,7 @@ function stripCodeFenceLines(text) {
     .trim();
 }
 
-function extractToolCallsFromText(text, allowedNames) {
+function extractToolCallsFromText(text, allowedNames, toolDefs) {
   const src = decodeToolTags(text);
   const calls = [];
   let rest = "";
@@ -863,8 +948,7 @@ function extractToolCallsFromText(text, allowedNames) {
   let m;
   while ((m = re.exec(src)) !== null) {
     const inner = m[1].trim();
-    const obj = repairJsonObject(inner);
-    const items = normalizeToolCallItems(obj);
+    const items = parseToolCallItemsFromRaw(inner, toolDefs);
     const made = makeOpenAIToolCalls(items, allowedNames);
     if (made.length) {
       rest += src.slice(last, m.index);
@@ -876,8 +960,7 @@ function extractToolCallsFromText(text, allowedNames) {
 
   if (!calls.length) {
     const cleaned = stripCodeFenceLines(src);
-    const obj = repairJsonObject(cleaned);
-    const items = normalizeToolCallItems(obj);
+    const items = parseToolCallItemsFromRaw(cleaned, toolDefs);
     const made = makeOpenAIToolCalls(items, allowedNames).filter((tc) => {
       if (allowedNames && allowedNames.length) return allowedNames.includes(tc.function.name);
       return true;
@@ -898,7 +981,7 @@ function estimateTokens(text) {
   return Math.max(1, Math.ceil(nonAscii + (s.length - nonAscii) / 4));
 }
 
-function createToolCallStreamFilter(allowedNames) {
+function createToolCallStreamFilter(allowedNames, toolDefs) {
   const TAG_OPEN = "<tool_call>";
   const TAG_CLOSE = "</tool_call>";
   let buf = "";
@@ -910,8 +993,8 @@ function createToolCallStreamFilter(allowedNames) {
     .replace(/\n{3,}/g, "\n\n");
 
   const parseInner = (raw) => {
-    const obj = repairJsonObject(raw.trim());
-    return makeOpenAIToolCalls(normalizeToolCallItems(obj), allowedNames);
+    const items = parseToolCallItemsFromRaw(raw, toolDefs);
+    return makeOpenAIToolCalls(items, allowedNames);
   };
 
   const feed = (chunk) => {
@@ -956,14 +1039,18 @@ function createToolCallStreamFilter(allowedNames) {
         const nextIdx = buf.indexOf(TAG_OPEN);
         if (endIdx !== -1 && (nextIdx === -1 || endIdx < nextIdx)) {
           const inner = buf.slice(0, endIdx);
-          toolCallsOut.push(...parseInner(inner));
+          const parsed = parseInner(inner);
+          if (parsed.length) toolCallsOut.push(...parsed);
+          else if (inner.trim()) textOut += inner.trim() + "\n";
           buf = buf.slice(endIdx + TAG_CLOSE.length);
           inTag = false;
           continue;
         }
         if (nextIdx !== -1) {
           const inner = buf.slice(0, nextIdx);
-          toolCallsOut.push(...parseInner(inner));
+          const parsed = parseInner(inner);
+          if (parsed.length) toolCallsOut.push(...parsed);
+          else if (inner.trim()) textOut += inner.trim() + "\n";
           buf = buf.slice(nextIdx + TAG_OPEN.length);
           continue;
         }
@@ -979,7 +1066,9 @@ function createToolCallStreamFilter(allowedNames) {
     const tail = entityHold;
     entityHold = "";
     if (inTag) {
-      toolCallsOut.push(...parseInner(buf));
+      const parsed = parseInner(buf);
+      if (parsed.length) toolCallsOut.push(...parsed);
+      else if ((buf + tail).trim()) textOut = cleanPrefixText(buf + tail);
     } else if (buf || tail) {
       textOut = cleanPrefixText(buf + tail).replace(/```+/g, "").trim();
     }
@@ -1257,7 +1346,7 @@ async function runUpstream(session, ctxInfo, body, signal) {
       let finishReason = "stop";
       let completionTokens = estimateTokens(full);
       if (toolsEnabled) {
-        const { content, toolCalls } = extractToolCallsFromText(full, allowedNames);
+        const { content, toolCalls } = extractToolCallsFromText(full, allowedNames, toolDefs);
         if (toolCalls.length) {
           message = { role: "assistant", content: content || null, tool_calls: toolCalls };
           finishReason = "tool_calls";
@@ -1328,7 +1417,7 @@ async function runUpstream(session, ctxInfo, body, signal) {
       async start(controller) {
         const push = (obj) => controller.enqueue(enc.encode(sseEncode(obj)));
         try {
-          const filter = toolsEnabled ? createToolCallStreamFilter(allowedNames) : null;
+          const filter = toolsEnabled ? createToolCallStreamFilter(allowedNames, toolDefs) : null;
           let toolCount = 0;
           let outputTextLen = 0;
           let toolArgsLen = 0;
@@ -1375,6 +1464,39 @@ async function runUpstream(session, ctxInfo, body, signal) {
           } else if (includeFollows && allFollows.length) {
             const suffix = "\n\n---\n**推荐追问**：" + allFollows.slice(0, 3).map((f) => `「${f}」`).join("、");
             push(openAIChunk(rid, created, model, { content: suffix }));
+          }
+
+          // 空回复兜底：绝不返回「0 正文 + 0 工具 + finish_reason:stop」（会触发客户端 EMPTY_RESPONSE）
+          if (toolCount === 0 && outputTextLen === 0) {
+            let recovered = "";
+            try {
+              const retryGen = streamUpstream({ session, botId, appId, question, files, signal });
+              while (true) {
+                const rn = await retryGen.next();
+                if (rn.done) break;
+                if (rn.value && rn.value.type === "delta" && rn.value.content) recovered += rn.value.content;
+              }
+            } catch {}
+            if (recovered.trim()) {
+              if (toolsEnabled) {
+                const ex = extractToolCallsFromText(recovered, allowedNames, toolDefs);
+                if (ex.toolCalls.length) {
+                  emitPart({ textOut: ex.content || "", toolCallsOut: ex.toolCalls });
+                } else {
+                  const plain = (ex.content || recovered).trim();
+                  outputTextLen += plain.length;
+                  push(openAIChunk(rid, created, model, { content: plain }));
+                }
+              } else {
+                outputTextLen += recovered.length;
+                push(openAIChunk(rid, created, model, { content: recovered }));
+              }
+            }
+            if (toolCount === 0 && outputTextLen === 0) {
+              const hint = "这次模型没有产出有效回复（可能被上游截断或格式异常），请点重试或换个说法再问一次。";
+              outputTextLen += hint.length;
+              push(openAIChunk(rid, created, model, { content: hint }));
+            }
           }
 
           const finishReason = toolCount > 0 ? "tool_calls" : "stop";
