@@ -6,6 +6,16 @@
 - 增加内存图片上传缓存（按 data URL 去重），同一图片多轮追问免重复上传。
 - 优化多轮问题拼接格式，本轮问题单独放在末尾避免与历史记录重复。
 
+## 1.2.0 (2026-12-31)
+
+新增 OpenAI Function Calling 工具调用支持，让 agent 客户端（DSH、OpenCode 等）能直接驱动萤火虫执行工具。
+
+- 自动将请求中的 `tools` 工具 schema 注入提示词，引导模型输出 `<tool_call>{"name":...,"arguments":{...}}</tool_call>` 协议；声明 `tool_call: true`。
+- 支持历史 `assistant.tool_calls` 与 `role: "tool"` 工具执行结果回传，拼接多轮工具上下文供上游参考。
+- 非流式与流式（SSE）响应均转换为标准 OpenAI `tool_calls` 与 `finish_reason: "tool_calls"`，支持一轮并行调用多个工具。
+- 兼容模型常见的输出偏差：Markdown 代码块包裹、JSON 裸对象、HTML 实体转义（`&lt;tool_call&gt;`）或 `<tool_calls>` 外层标签，流式解析支持跨分片标签切分与半截实体暂存。
+- `tool_choice: "none"` 时不启用工具协议注入。
+
 ## 1.1.0 (2026-12-30)
 
 新增图文识题（多模态图片输入）。

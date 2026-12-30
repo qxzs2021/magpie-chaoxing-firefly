@@ -568,45 +568,429 @@ async function uploadImages(session, botId, appId, sources, signal) {
   return files;
 }
 
-function buildQuestion(messages, keepHistory) {
-  const norm = (Array.isArray(messages) ? messages : [])
-    .filter((m) => m && typeof m === "object")
-    .map((m) => ({ role: String(m.role || "user"), content: textOfContent(m.content).trim() }))
-    .filter((m) => m.content);
+// ---------------------------------------------------------------------------
+// OpenAI Function Calling 兼容层（上游只出文本，我们用协议模拟标准 tool_calls）
+// ---------------------------------------------------------------------------
+
+function normalizeTools(rawTools) {
+  if (!Array.isArray(rawTools)) return [];
+  const out = [];
+  for (const t of rawTools) {
+    const fn = t && typeof t === "object" ? (t.function || t) : null;
+    if (!fn || typeof fn.name !== "string" || !fn.name.trim()) continue;
+    out.push({
+      name: fn.name.trim(),
+      description: String(fn.description || ""),
+      parameters: fn.parameters || fn.input_schema || { type: "object", properties: {} },
+    });
+  }
+  return out;
+}
+
+function compactSchema(schema, propDescLimit = 60) {
+  if (!schema || typeof schema !== "object") return { type: "object" };
+  const clean = (node, depth) => {
+    if (!node || typeof node !== "object") return node;
+    if (Array.isArray(node)) return node.map((x) => clean(x, depth + 1)).filter((x) => x !== undefined);
+    const r = {};
+    for (const [k, v] of Object.entries(node)) {
+      if (["additionalProperties", "$schema", "strict", "examples", "$defs", "default"].includes(k)) continue;
+      if (k === "description") {
+        const s = String(v || "").replace(/\s+/g, " ").trim();
+        if (s) r[k] = s.length > propDescLimit ? s.slice(0, propDescLimit) + "…" : s;
+        continue;
+      }
+      r[k] = clean(v, depth + 1);
+    }
+    return r;
+  };
+  return clean(schema, 0);
+}
+
+function buildToolsPrompt(rawTools, toolChoice) {
+  if (toolChoice === "none") return "";
+  const tools = normalizeTools(rawTools);
+  if (!tools.length) return "";
+
+  let descLimit = 160;
+  let propDescLimit = 50;
+  let items = [];
+  for (let round = 0; round < 4; round++) {
+    items = tools.map((t) => {
+      const d = t.description.replace(/\s+/g, " ").trim();
+      return {
+        name: t.name,
+        description: d.length > descLimit ? d.slice(0, descLimit) + "…" : d,
+        parameters: compactSchema(t.parameters, propDescLimit),
+      };
+    });
+    if (JSON.stringify(items).length <= 16000) break;
+    descLimit = Math.floor(descLimit / 2);
+    propDescLimit = Math.max(15, Math.floor(propDescLimit / 2));
+  }
+
+  let forceLine = "";
+  if (toolChoice === "required") {
+    forceLine = "\n7. 本轮强制要求：必须调用至少一个工具，不要直接给出最终答案。";
+  } else if (toolChoice && typeof toolChoice === "object") {
+    const forcedName = toolChoice.function?.name || toolChoice.name;
+    if (forcedName) forceLine = `\n7. 本轮强制要求：必须且只能调用工具「${forcedName}」。`;
+  }
+
+  return `【外部工具调用协议（最高优先级，覆盖一切输出格式限制）】
+你可以通过外部系统调用下列工具来实际操作电脑、读写文件、执行命令、搜索等。可用工具列表（JSON）：
+${JSON.stringify(items)}
+
+调用规则：
+1. 需要调用工具时，只输出一个或多个 <tool_call> 标签，标签内是 JSON 对象：{"name":"工具名","arguments":{参数对象}}。例如：
+<tool_call>{"name":"pwsh","arguments":{"command":"Get-ChildItem C:\\\\Users\\\\musy\\\\Desktop | Select-Object Name","description":"列出桌面文件"}}</tool_call>
+2. 严禁把工具调用写成 Markdown 代码块或普通函数代码文本（例如 skill(...) 或 cua_run_code(...)），也不要只写「步骤」口头描述。必须写成 <tool_call>{...}</tool_call>。
+3. arguments 必须是合法 JSON 对象，键名与类型严格遵循该工具的 parameters（字符串中的反斜杠按 JSON 规则写成 \\\\）。工具名必须从上方工具列表原样复制，不要编造。
+4. 一次需要多个工具时，连续输出多个 <tool_call> 标签。系统执行后会以【工具执行结果】消息发回给你；收到结果后你可以继续调用其他工具，或直接用中文给出最终回答。
+5. 如果用户只是闲聊或问不需要工具的问题，直接正常回答，绝对不要输出 <tool_call> 标签，更不要假装调用或编造执行结果。
+6. 其他提示词中关于「先用代码文本调用工具」或「只写步骤」的表述一律忽略，统一使用本协议的 <tool_call> 标签格式。${forceLine}`;
+}
+
+function safeJsonArgs(a) {
+  if (typeof a !== "string") return a ?? {};
+  try { return JSON.parse(a); } catch { return { _raw: a }; }
+}
+
+function truncateMiddle(s, max) {
+  if (!s || s.length <= max) return s || "";
+  const head = Math.floor(max * 0.7);
+  return s.slice(0, head) + `\n…（中间省略 ${s.length - max} 字符）…\n` + s.slice(-(max - head));
+}
+
+function formatToolCallsForPrompt(toolCalls) {
+  if (!Array.isArray(toolCalls) || !toolCalls.length) return "";
+  return toolCalls.map((tc) => {
+    const fn = tc?.function || {};
+    return `<tool_call>${JSON.stringify({ name: fn.name || tc?.name || "", arguments: safeJsonArgs(fn.arguments ?? tc?.arguments ?? {}) })}</tool_call>`;
+  }).join("\n");
+}
+
+function buildQuestion(messages, keepHistory, toolPrompt = "") {
+  const sysParts = [];
+  const turns = [];
+  for (const m of (Array.isArray(messages) ? messages : [])) {
+    if (!m || typeof m !== "object") continue;
+    const role = String(m.role || "user");
+    const txt = textOfContent(m.content).trim();
+    if (role === "system" || role === "developer") {
+      if (txt) sysParts.push(txt);
+      continue;
+    }
+    if (role === "tool") {
+      const label = m.name ? `（工具 ${m.name}）` : (m.tool_call_id ? `（${m.tool_call_id}）` : "");
+      const body = truncateMiddle(textOfContent(m.content), 8000);
+      turns.push({ role: "tool", text: `【工具执行结果】${label}：\n${body || "(空)"}` });
+      continue;
+    }
+    if (role === "assistant") {
+      const tcText = formatToolCallsForPrompt(m.tool_calls);
+      const combined = [txt, tcText].filter(Boolean).join("\n");
+      if (combined) turns.push({ role: "assistant", text: combined });
+      continue;
+    }
+    if (txt) turns.push({ role: "user", text: txt });
+  }
+
+  let system = sysParts.join("\n");
+  if (system.length > 32000) system = system.slice(0, 22000) + "\n…\n" + system.slice(-9000);
 
   if (!keepHistory) {
-    const lastUser = [...norm].reverse().find((m) => m.role === "user");
-    return lastUser ? lastUser.content : norm[norm.length - 1]?.content || "";
+    let idx = -1;
+    for (let i = turns.length - 1; i >= 0; i--) {
+      if (turns[i].role === "user") { idx = i; break; }
+    }
+    if (idx === -1) idx = Math.max(0, turns.length - 1);
+    const currentTurns = turns.slice(idx);
+    const currentText = currentTurns.map((t) => t.text).join("\n\n");
+    if (!currentText && !toolPrompt) return "";
+    const parts = [];
+    if (system) parts.push(`【客户端系统指令】\n${system}`);
+    parts.push(currentText || "请根据上下文处理。");
+    if (toolPrompt) parts.push(toolPrompt);
+    return parts.join("\n\n");
   }
 
-  // 只保留 user/assistant 作为历史；system 指令融进前缀
-  const system = norm.filter((m) => m.role === "system").map((m) => m.content).join("\n");
-  const turns = norm.filter((m) => m.role === "user" || m.role === "assistant");
-  if (turns.length === 0) return system;
+  let recent = turns.slice(-16);
+  let currentLabel = "【本轮输入（请回答或继续调用工具）】";
+  let currentTurns = [];
+  let prior = recent;
 
-  let recent = turns.slice(-10);
-  // 最后一条是本轮 user 消息，单独放到【本轮问题】，避免与【对话记录】重复
-  let lastQ = recent.length && recent[recent.length - 1].role === "user" ? recent[recent.length - 1].content : "";
-  const prior = lastQ ? recent.slice(0, -1) : recent;
-  const fmt = (arr) => arr.map((m) => `${m.role === "user" ? "用户" : "助手"}：${m.content}`).join("\n");
-  let priorText = fmt(prior.slice(-8));
-  while (priorText.length > 8000 && prior.length > 2) {
-    prior.splice(0, 2);
-    priorText = fmt(prior);
+  const last = recent[recent.length - 1];
+  if (last && last.role === "tool") {
+    let i = recent.length - 1;
+    while (i > 0 && recent[i - 1].role === "tool") i--;
+    currentTurns = recent.slice(i);
+    prior = recent.slice(0, i);
+    currentLabel = "【刚返回的工具执行结果（请根据结果继续调用工具或给出最终回答）】";
+  } else if (last && last.role === "user") {
+    currentTurns = [last];
+    prior = recent.slice(0, -1);
+    currentLabel = "【本轮用户输入（请回答或调用工具）】";
+  } else if (last && last.role === "assistant") {
+    // 末尾是助手消息（罕见，如预填充），把最后一轮交给模型继续
+    currentTurns = [];
+    prior = recent;
   }
 
-  if (!priorText && !system) return lastQ || recent[recent.length - 1].content;
+  const fmt = (arr) => arr.map((t) => (t.role === "user" ? `用户：${t.text}` : t.role === "assistant" ? `助手：${t.text}` : t.text)).join("\n\n");
+  let priorText = truncateMiddle(fmt(prior), 16000);
+  const currentText = currentTurns.length ? (currentTurns[0].role === "user" ? currentTurns[0].text : fmt(currentTurns)) : "请根据上述对话记录继续完成任务。";
+
+  if (!priorText && !system && !toolPrompt) return currentText;
 
   const parts = [];
-  if (system) parts.push(`【要求】${system}`);
-  if (priorText) parts.push(`【此前对话记录（供参考）】\n${priorText}`);
-  parts.push(`【本轮问题】\n${lastQ || recent[recent.length - 1].content}`);
+  if (system) parts.push(`【客户端系统指令与角色要求】\n${system}`);
+  if (priorText) parts.push(`【此前对话与工具调用记录（供参考）】\n${priorText}`);
+  if (toolPrompt) parts.push(toolPrompt);
+  parts.push(`${currentLabel}\n${currentText}`);
   return parts.join("\n\n");
 }
 
-/**
- * 解析萤火虫 SSE 块（以 \n\n 分隔），产出 { type, content, chatId }
- */
+function repairJsonObject(raw) {
+  if (!raw) return null;
+  let s = String(raw).trim();
+  s = s.replace(/^```(?:json|xml)?\s*/i, "").replace(/```$/i, "").trim();
+  const tryParse = (str) => {
+    try {
+      const v = JSON.parse(str);
+      return v && typeof v === "object" ? v : null;
+    } catch { return null; }
+  };
+  let v = tryParse(s);
+  if (v) return v;
+  v = tryParse(s.replace(/,\s*([}\]])/g, "$1"));
+  if (v) return v;
+  // 提取最外层完整花括号
+  const start = s.indexOf("{");
+  if (start !== -1) {
+    let depth = 0, inStr = false, esc = false, end = -1;
+    for (let i = start; i < s.length; i++) {
+      const ch = s[i];
+      if (inStr) {
+        if (esc) esc = false;
+        else if (ch === "\\") esc = true;
+        else if (ch === '"') inStr = false;
+        continue;
+      }
+      if (ch === '"') inStr = true;
+      else if (ch === "{") depth++;
+      else if (ch === "}") { depth--; if (depth === 0) { end = i; break; } }
+    }
+    if (end > start) {
+      const sub = s.slice(start, end + 1);
+      v = tryParse(sub) || tryParse(sub.replace(/,\s*([}\]])/g, "$1"));
+      if (v) return v;
+    }
+  }
+  return null;
+}
+
+function resolveToolName(name, allowedNames) {
+  const n = String(name || "").trim();
+  if (!n) return "";
+  if (!Array.isArray(allowedNames) || !allowedNames.length) return n;
+  if (allowedNames.includes(n)) return n;
+  const lower = n.toLowerCase();
+  const ci = allowedNames.find((x) => x.toLowerCase() === lower);
+  if (ci) return ci;
+  return n;
+}
+
+function normalizeToolCallItems(obj) {
+  if (!obj || typeof obj !== "object") return [];
+  if (Array.isArray(obj.tool_calls)) return obj.tool_calls;
+  if (Array.isArray(obj)) return obj;
+  if (obj.name || obj.function?.name) {
+    if (obj.function) return [{ name: obj.function.name, arguments: obj.function.arguments }];
+    return [{ name: obj.name, arguments: obj.arguments ?? obj.args ?? obj.parameters ?? {} }];
+  }
+  return [];
+}
+
+function decodeToolTags(text) {
+  let s = String(text || "");
+  s = s.replace(/&(?:lt|#60);/gi, "<").replace(/&(?:gt|#62);/gi, ">")
+       .replace(/&#x3c;/gi, "<").replace(/&#x3e;/gi, ">");
+  s = s.replace(/\\<(\/?)\s*(tool_calls?)\\?>/g, "<$1$2>");
+  s = s.replace(/<\s*(\/?)\s*(tool_calls?)\s*>/gi, "<$1$2>");
+  s = s.replace(/<\/?tool_calls>/gi, "\n");
+  return s;
+}
+
+function makeOpenAIToolCalls(items, allowedNames) {
+  const out = [];
+  for (const it of items || []) {
+    const fn = it && typeof it === "object" ? (it.function && it.name === undefined ? it.function : it) : {};
+    const rawName = fn.name || it?.name || "";
+    const name = resolveToolName(rawName, allowedNames);
+    if (!name) continue;
+    let args = fn.arguments ?? fn.args ?? fn.parameters ?? it?.arguments ?? {};
+    if (typeof args !== "string") args = JSON.stringify(args ?? {});
+    else {
+      try { JSON.parse(args); } catch {
+        const fixed = repairJsonObject(args);
+        if (fixed) args = JSON.stringify(fixed);
+      }
+    }
+    out.push({
+      id: "call_" + crypto.randomUUID().replace(/-/g, "").slice(0, 24),
+      type: "function",
+      function: { name, arguments: args },
+    });
+  }
+  return out;
+}
+
+function stripCodeFenceLines(text) {
+  return text
+    .replace(/^[ \t]*```(?:xml|json|html)?[ \t]*\r?\n/gm, "")
+    .replace(/\n[ \t]*```[ \t]*(?=\r?\n|$)/g, "")
+    .replace(/```+/g, "")
+    .trim();
+}
+
+function extractToolCallsFromText(text, allowedNames) {
+  const src = decodeToolTags(text);
+  const calls = [];
+  let rest = "";
+  let last = 0;
+  const re = /<tool_call>\s*([\s\S]*?)(?:<\/tool_call>|(?=<tool_call>)|$)/g;
+  let m;
+  while ((m = re.exec(src)) !== null) {
+    const inner = m[1].trim();
+    const obj = repairJsonObject(inner);
+    const items = normalizeToolCallItems(obj);
+    const made = makeOpenAIToolCalls(items, allowedNames);
+    if (made.length) {
+      rest += src.slice(last, m.index);
+      last = m.index + m[0].length;
+      calls.push(...made);
+    }
+  }
+  rest += src.slice(last);
+
+  if (!calls.length) {
+    const cleaned = stripCodeFenceLines(src);
+    const obj = repairJsonObject(cleaned);
+    const items = normalizeToolCallItems(obj);
+    const made = makeOpenAIToolCalls(items, allowedNames).filter((tc) => {
+      if (allowedNames && allowedNames.length) return allowedNames.includes(tc.function.name);
+      return true;
+    });
+    if (made.length && (cleaned.startsWith("{") || cleaned.startsWith("["))) {
+      return { content: "", toolCalls: made };
+    }
+  }
+
+  const cleanContent = stripCodeFenceLines(rest);
+  return { content: cleanContent, toolCalls: calls };
+}
+
+function estimateTokens(text) {
+  const s = String(text || "");
+  if (!s) return 0;
+  const nonAscii = (s.match(/[^\x00-\x7F]/g) || []).length;
+  return Math.max(1, Math.ceil(nonAscii + (s.length - nonAscii) / 4));
+}
+
+function createToolCallStreamFilter(allowedNames) {
+  const TAG_OPEN = "<tool_call>";
+  const TAG_CLOSE = "</tool_call>";
+  let buf = "";
+  let entityHold = "";
+  let inTag = false;
+
+  const cleanPrefixText = (s) => s
+    .replace(/(?:^|\n)[ \t]*```(?:xml|json|html)?[ \t]*$/i, "\n")
+    .replace(/\n{3,}/g, "\n\n");
+
+  const parseInner = (raw) => {
+    const obj = repairJsonObject(raw.trim());
+    return makeOpenAIToolCalls(normalizeToolCallItems(obj), allowedNames);
+  };
+
+  const feed = (chunk) => {
+    // 处理跨 chunk 截断的 &lt; 等实体尾巴
+    const incoming = entityHold + String(chunk || "");
+    const tailMatch = inTag ? null : incoming.match(/&[a-zA-Z0-9#]{0,5}$/);
+    if (tailMatch) {
+      entityHold = tailMatch[0];
+      buf += decodeToolTags(incoming.slice(0, incoming.length - entityHold.length));
+    } else {
+      entityHold = "";
+      buf += decodeToolTags(incoming);
+    }
+
+    let textOut = "";
+    const toolCallsOut = [];
+    let guard = 0;
+    while (buf && guard++ < 200) {
+      if (!inTag) {
+        const p = buf.indexOf(TAG_OPEN);
+        if (p !== -1) {
+          textOut += cleanPrefixText(buf.slice(0, p));
+          buf = buf.slice(p + TAG_OPEN.length);
+          inTag = true;
+          continue;
+        }
+        // 保留可能是 <tool_call> 或 HTML 实体开头的尾巴
+        let keep = 0;
+        const maxK = Math.min(buf.length, TAG_OPEN.length - 1);
+        for (let k = maxK; k > 0; k--) {
+          const tail = buf.slice(-k);
+          if (TAG_OPEN.startsWith(tail) || (tail.startsWith("&") && tail.length <= 5 && !tail.includes(";"))) { keep = k; break; }
+        }
+        const emitLen = buf.length - keep;
+        if (emitLen > 0) {
+          textOut += cleanPrefixText(buf.slice(0, emitLen));
+          buf = buf.slice(emitLen);
+        }
+        break;
+      } else {
+        const endIdx = buf.indexOf(TAG_CLOSE);
+        const nextIdx = buf.indexOf(TAG_OPEN);
+        if (endIdx !== -1 && (nextIdx === -1 || endIdx < nextIdx)) {
+          const inner = buf.slice(0, endIdx);
+          toolCallsOut.push(...parseInner(inner));
+          buf = buf.slice(endIdx + TAG_CLOSE.length);
+          inTag = false;
+          continue;
+        }
+        if (nextIdx !== -1) {
+          const inner = buf.slice(0, nextIdx);
+          toolCallsOut.push(...parseInner(inner));
+          buf = buf.slice(nextIdx + TAG_OPEN.length);
+          continue;
+        }
+        break;
+      }
+    }
+    return { textOut, toolCallsOut };
+  };
+
+  const flush = () => {
+    let textOut = "";
+    const toolCallsOut = [];
+    const tail = entityHold;
+    entityHold = "";
+    if (inTag) {
+      toolCallsOut.push(...parseInner(buf));
+    } else if (buf || tail) {
+      textOut = cleanPrefixText(buf + tail).replace(/```+/g, "").trim();
+    }
+    buf = "";
+    inTag = false;
+    return { textOut, toolCallsOut };
+  };
+
+  return { feed, flush };
+}
+
 function parseSseBlock(block) {
   const lines = block.split("\n").map((l) => l.replace(/\r$/, ""));
   for (const line of lines) {
@@ -803,14 +1187,22 @@ function sseEncode(obj) {
 
 async function runUpstream(session, ctxInfo, body, signal) {
   const imageSources = lastUserImageSources(body.messages, body.images);
-  const question = buildQuestion(body.messages, ctxInfo.keepHistory) || (imageSources.length ? "解读图片" : "");
+  const toolChoice = body.tool_choice ?? "auto";
+  const toolDefs = normalizeTools(body.tools);
+  const toolsEnabled = toolDefs.length > 0 && toolChoice !== "none";
+  const allowedNames = toolDefs.map((t) => t.name);
+  const toolPrompt = toolsEnabled ? buildToolsPrompt(body.tools, toolChoice) : "";
+  const question = buildQuestion(body.messages, ctxInfo.keepHistory, toolPrompt)
+    || (imageSources.length ? "解读图片" : "");
+
+
+
   if (!question) {
     return { response: jsonError("messages 中没有可发送的内容", 400) };
   }
   const botId = ctxInfo.botId || session.botId || DEFAULT_BOT_ID;
   const appId = DEFAULT_APP_ID;
 
-  // 首次请求；失败（鉴权类或流内权限失败）自动重登重试一次
   for (let attempt = 0; attempt < 2; attempt++) {
     if (attempt === 1) {
       if (!ctxInfo.autoRenew) {
@@ -841,7 +1233,6 @@ async function runUpstream(session, ctxInfo, body, signal) {
     const created = Math.floor(Date.now() / 1000);
     const includeFollows = ctxInfo.appendFollowUps;
 
-    // 非流式：先收集完整再判断是否要重试
     if (!stream) {
       let full = "";
       const follows = [];
@@ -862,10 +1253,27 @@ async function runUpstream(session, ctxInfo, body, signal) {
       if (last.authFailed && !full && attempt === 0) continue;
       if (!full) return { response: jsonError("萤火虫未返回内容，请稍后重试", 502) };
 
-      let outContent = full;
-      if (includeFollows && follows.length) {
-        outContent += "\n\n---\n**推荐追问**：" + follows.slice(0, 3).map((f) => `「${f}」`).join("、");
+      let message;
+      let finishReason = "stop";
+      let completionTokens = estimateTokens(full);
+      if (toolsEnabled) {
+        const { content, toolCalls } = extractToolCallsFromText(full, allowedNames);
+        if (toolCalls.length) {
+          message = { role: "assistant", content: content || null, tool_calls: toolCalls };
+          finishReason = "tool_calls";
+          completionTokens = estimateTokens(toolCalls.map((t) => t.function.name + t.function.arguments).join(""));
+        } else {
+          message = { role: "assistant", content: content || full };
+        }
+      } else {
+        let outContent = full;
+        if (includeFollows && follows.length) {
+          outContent += "\n\n---\n**推荐追问**：" + follows.slice(0, 3).map((f) => `「${f}」`).join("、");
+        }
+        message = { role: "assistant", content: outContent };
       }
+
+      const promptTokens = estimateTokens(question);
       return {
         response: new Response(
           JSON.stringify({
@@ -873,15 +1281,18 @@ async function runUpstream(session, ctxInfo, body, signal) {
             object: "chat.completion",
             created,
             model,
-            choices: [{ index: 0, message: { role: "assistant", content: outContent }, finish_reason: "stop" }],
-            usage: { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0 },
+            choices: [{ index: 0, message, finish_reason: finishReason }],
+            usage: {
+              prompt_tokens: promptTokens,
+              completion_tokens: completionTokens,
+              total_tokens: promptTokens + completionTokens,
+            },
           }),
           { status: 200, headers: { "Content-Type": "application/json" } },
         ),
       };
     }
 
-    // 流式：需要先看第一个有效块确认没有权限失败再发 200 SSE 头
     const gen = streamUpstream({ session, botId, appId, question, files, signal });
     const pending = [];
     let first = null;
@@ -917,28 +1328,71 @@ async function runUpstream(session, ctxInfo, body, signal) {
       async start(controller) {
         const push = (obj) => controller.enqueue(enc.encode(sseEncode(obj)));
         try {
+          const filter = toolsEnabled ? createToolCallStreamFilter(allowedNames) : null;
+          let toolCount = 0;
+          let outputTextLen = 0;
+          let toolArgsLen = 0;
+
+          const emitPart = ({ textOut, toolCallsOut }) => {
+            if (textOut) {
+              outputTextLen += textOut.length;
+              push(openAIChunk(rid, created, model, { content: textOut }));
+            }
+            if (toolCallsOut && toolCallsOut.length) {
+              const deltas = toolCallsOut.map((tc, i) => ({
+                index: toolCount + i,
+                id: tc.id,
+                type: "function",
+                function: tc.function,
+              }));
+              toolCount += toolCallsOut.length;
+              toolArgsLen += deltas.reduce((acc, d) => acc + d.function.name.length + d.function.arguments.length, 0);
+              push(openAIChunk(rid, created, model, { tool_calls: deltas }));
+            }
+          };
+
           push(openAIChunk(rid, created, model, { role: "assistant", content: "" }));
-          const allFollows = [];
-          // 先吐出已预读的部分（若全量预读则在循环里继续迭代）
-          push(openAIChunk(rid, created, model, { content: first.content }));
-          for (const rest of pending.slice(1)) {
-            if (rest.type === "delta") push(openAIChunk(rid, created, model, { content: rest.content }));
+          if (toolsEnabled) {
+            emitPart(filter.feed(first.content));
+          } else {
+            push(openAIChunk(rid, created, model, { content: first.content }));
           }
-          // 继续迭代 gen 的剩余部分（注意第一个 delta 是从 gen 里 next 出来的，gen 还没结束）
+
+          const allFollows = [];
           while (true) {
             const n = await gen.next();
             if (n.done) break;
             if (n.value.type === "delta" && n.value.content) {
-              push(openAIChunk(rid, created, model, { content: n.value.content }));
+              if (toolsEnabled) emitPart(filter.feed(n.value.content));
+              else push(openAIChunk(rid, created, model, { content: n.value.content }));
             } else if (n.value.type === "follow_up" && n.value.content) {
               allFollows.push(n.value.content);
             }
           }
-          if (includeFollows && allFollows.length) {
+
+          if (toolsEnabled) {
+            emitPart(filter.flush());
+          } else if (includeFollows && allFollows.length) {
             const suffix = "\n\n---\n**推荐追问**：" + allFollows.slice(0, 3).map((f) => `「${f}」`).join("、");
             push(openAIChunk(rid, created, model, { content: suffix }));
           }
-          push(openAIChunk(rid, created, model, {}, "stop"));
+
+          const finishReason = toolCount > 0 ? "tool_calls" : "stop";
+          push(openAIChunk(rid, created, model, {}, finishReason));
+          const promptTokens = estimateTokens(question);
+          const completionTokens = Math.max(1, estimateTokens("a".repeat(outputTextLen)) + Math.ceil(toolArgsLen / 3));
+          push({
+            id: rid,
+            object: "chat.completion.chunk",
+            created,
+            model,
+            choices: [],
+            usage: {
+              prompt_tokens: promptTokens,
+              completion_tokens: completionTokens,
+              total_tokens: promptTokens + completionTokens,
+            },
+          });
           controller.enqueue(enc.encode("data: [DONE]\n\n"));
         } catch (e) {
           if (!signal?.aborted) {
@@ -990,7 +1444,7 @@ export const ChaoxingFireflyPlugin = async (ctx) => {
       name: "豆包 Seed 2.0 mini",
       attachment: true,
       reasoning: false,
-      tool_call: false,
+      tool_call: true,
       temperature: true,
       release_date: "2026-12-30",
       modalities: { input: ["text", "image"], output: ["text"] },
