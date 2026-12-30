@@ -1,0 +1,1206 @@
+import crypto from "node:crypto";
+
+/**
+ * magpie-chaoxing-firefly
+ * 学习通「萤火虫」AI Magpie 插件
+ * - 账号密码登录（AES-128-CBC，同官方 login.js）
+ * - Cookie 粘贴登录（备用）
+ * - 自动续登录态：Magpie refresh 定时续期 + 请求内 bot-info 自检 + talk-v1 失败自动重登重试
+ */
+
+const PROVIDER = "chaoxing-firefly";
+const DEFAULT_BOT_ID = "7429626930406326309";
+const DEFAULT_APP_ID = "1192651262850";
+
+const UA =
+  "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36 Edg/159.0.0.0";
+
+const BASE_URL = "https://stat2-ans.chaoxing.com/stat2";
+const BOT_INDEX_URL = "https://stat2-ans.chaoxing.com/bot/index";
+const BOT_INFO_URL = "https://stat2-ans.chaoxing.com/bot/api/bot-info";
+const PASSPORT_BASE = "https://passport2.chaoxing.com";
+const I_BASE = "https://i.chaoxing.com";
+const VISIT_COURSES_URL = "https://mooc1.chaoxing.com/visit/courses";
+
+const CX_AES_KEY = "u2oh6Vu^HWe4_AES"; // 与 passport2-static login.js 一致（16 字节）
+const PASS_STORE_KEY = "u2oh6Vu^HWe4_AES"; // 本地插件 metadata 中密码混淆存储 key
+
+// 会话本地认为新鲜的时间窗口（40 分钟）；提前 5 分钟触发 Magpie refresh
+const SESSION_TTL_MS = 40 * 60 * 1000;
+const REFRESH_LEAD_MS = 5 * 60 * 1000;
+
+const ICON = "data:image/png;base64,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";
+
+// ---------------------------------------------------------------------------
+// 工具函数
+// ---------------------------------------------------------------------------
+
+function aesEncrypt(text) {
+  const key = Buffer.from(CX_AES_KEY, "utf8");
+  const cipher = crypto.createCipheriv("aes-128-cbc", key, key);
+  return Buffer.concat([cipher.update(String(text), "utf8"), cipher.final()]).toString("base64");
+}
+
+function passEncrypt(plain) {
+  const key = Buffer.from(PASS_STORE_KEY, "utf8");
+  const cipher = crypto.createCipheriv("aes-128-cbc", key, key);
+  return Buffer.concat([cipher.update(String(plain), "utf8"), cipher.final()]).toString("base64");
+}
+
+function passDecrypt(enc) {
+  const key = Buffer.from(PASS_STORE_KEY, "utf8");
+  const decipher = crypto.createDecipheriv("aes-128-cbc", key, key);
+  const b64 = String(enc || "").replace(/\s+/g, "");
+  if (!b64) throw new Error("缺少已保存的密码，请重新登录");
+  return Buffer.concat([decipher.update(Buffer.from(b64, "base64")), decipher.final()]).toString("utf8");
+}
+
+function mergeCookies(cookieHeader, setCookies) {
+  const map = new Map();
+  for (const part of String(cookieHeader || "").split(";")) {
+    const t = part.trim();
+    if (!t || !t.includes("=")) continue;
+    const i = t.indexOf("=");
+    map.set(t.slice(0, i), t.slice(i + 1));
+  }
+  for (const sc of setCookies || []) {
+    const first = String(sc || "").split(";")[0].trim();
+    if (!first || !first.includes("=")) continue;
+    const i = first.indexOf("=");
+    const name = first.slice(0, i);
+    const val = first.slice(i + 1);
+    if (val === "" || /max-age=0/i.test(sc) || /expires=Thu, 01 Jan 1970/i.test(sc)) {
+      map.delete(name);
+    } else {
+      map.set(name, val);
+    }
+  }
+  return [...map.entries()].map(([k, v]) => `${k}=${v}`).join("; ");
+}
+
+function cookieValue(cookieStr, name) {
+  const m = new RegExp(`(?:^|;\\s*)${name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}=([^;]*)`).exec(String(cookieStr || ""));
+  return m ? decodeURIComponent(m[1]) : "";
+}
+
+async function reqText(url, { method = "GET", headers = {}, body, redirect = "follow", timeoutMs = 30000, signal } = {}) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(new Error(`请求超时: ${url}`)), timeoutMs);
+  const onAbort = () => controller.abort(signal.reason || new Error("aborted"));
+  if (signal) {
+    if (signal.aborted) controller.abort(signal.reason);
+    else signal.addEventListener("abort", onAbort, { once: true });
+  }
+  try {
+    const r = await fetch(url, {
+      method,
+      headers: { "User-Agent": UA, ...headers },
+      body,
+      redirect,
+      signal: controller.signal,
+    });
+    const setCookies = typeof r.headers.getSetCookie === "function" ? r.headers.getSetCookie() : [];
+    const text = await r.text();
+    return { status: r.status, url: r.url, headers: r.headers, setCookies, text };
+  } finally {
+    clearTimeout(timer);
+    if (signal) signal.removeEventListener("abort", onAbort);
+  }
+}
+
+function decodeHtml(s) {
+  return String(s || "")
+    .replace(/&amp;/g, "&")
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;/g, "'")
+    .replace(/&lt;/g, "<")
+    .replace(/&gt;/g, ">");
+}
+
+function parseInputHidden(html, name) {
+  const re = new RegExp(`<input[^>]*name=["']${name}["'][^>]*>`, "i");
+  const tag = re.exec(html)?.[0] || "";
+  const vm = /value=["']([^"']*)["']/i.exec(tag);
+  return decodeHtml(vm ? vm[1] : "");
+}
+
+function signedInError(message) {
+  const e = new Error(message);
+  e.signIn = "expired";
+  return e;
+}
+
+// ---------------------------------------------------------------------------
+// 学习通登录与萤火虫会话
+// ---------------------------------------------------------------------------
+
+/**
+ * 账号密码登录，返回 { cookie, uid, passwordEnc }
+ */
+async function loginPasswordRaw(username, password, signal) {
+  if (!username || !password) throw new Error("账号和密码不能为空");
+  const jarInit = "";
+
+  // 1. 拉登录页，拿 fid/refer/隐藏域
+  const referUrl = `${PASSPORT_BASE}/login?fid=-1&refer=${encodeURIComponent("http://i.chaoxing.com")}`;
+  const lp = await reqText(referUrl, { signal, timeoutMs: 20000 });
+  let cookie = mergeCookies(jarInit, lp.setCookies);
+  const html = lp.text;
+
+  const fid = parseInputHidden(html, "fid") || "-1";
+  const refer = parseInputHidden(html, "refer") || "http://i.chaoxing.com";
+  const t = parseInputHidden(html, "t") || "true";
+  const forbidotherlogin = parseInputHidden(html, "forbidotherlogin") || "0";
+  const validate = parseInputHidden(html, "validate") || "";
+  const doubleFactorLogin = parseInputHidden(html, "doubleFactorLogin") || "0";
+  const independentId = parseInputHidden(html, "independentId") || "";
+  const independentNameId = parseInputHidden(html, "independentNameId") || "";
+  const needVcode = /id=["']needVcode["'][^>]*value=["']1["']/i.test(html);
+
+  let unameField = username;
+  let passwordField = password;
+  if (t === "true") {
+    unameField = aesEncrypt(username);
+    passwordField = aesEncrypt(password);
+  }
+  if (needVcode && !validate) {
+    throw new Error("学习通要求滑块验证码（needVcode=1），请先在浏览器登录一次或使用 Cookie 登录");
+  }
+
+  const form = new URLSearchParams({
+    fid,
+    uname: unameField,
+    password: passwordField,
+    refer,
+    t,
+    forbidotherlogin,
+    validate,
+    doubleFactorLogin,
+    independentId,
+    independentNameId,
+  });
+
+  // 2. POST /fanyalogin
+  const lr = await reqText(`${PASSPORT_BASE}/fanyalogin`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8",
+      Origin: PASSPORT_BASE,
+      Referer: referUrl,
+      "X-Requested-With": "XMLHttpRequest",
+      Cookie: cookie,
+    },
+    body: form.toString(),
+    redirect: "manual",
+    signal,
+    timeoutMs: 25000,
+  });
+  cookie = mergeCookies(cookie, lr.setCookies);
+
+  let j;
+  try {
+    j = JSON.parse(lr.text);
+  } catch {
+    throw new Error(`学习通登录接口返回非 JSON（HTTP ${lr.status}）：${lr.text.slice(0, 120)}`);
+  }
+  const data = j.data || j;
+  if (!data || data.status !== true) {
+    const mes = data?.mes || data?.msg2 || data?.msg || j.msg || "账号或密码错误";
+    throw signedInError(`学习通登录失败：${mes}`);
+  }
+  if (data.containTwoFactorLogin) {
+    throw signedInError("学习通账号触发了双因子安全验证，请先在网页完成验证，或改用 Cookie 登录");
+  }
+  if (data.weakpwd) {
+    throw signedInError("学习通提示当前为弱密码需修改后才能登录，请先在网页修改密码，或改用 Cookie 登录");
+  }
+
+  // 3. 跟随跳转链收集完整 SSO Cookie（vc3 等）
+  const jumpUrls = [];
+  if (data.url) {
+    try {
+      jumpUrls.push(decodeURIComponent(data.url));
+    } catch {
+      jumpUrls.push(data.url);
+    }
+  }
+  jumpUrls.push(`${I_BASE}/`);
+  for (const ju of jumpUrls) {
+    try {
+      let cur = ju;
+      for (let hop = 0; hop < 6 && cur; hop++) {
+        const jr = await reqText(cur, {
+          headers: { Cookie: cookie },
+          redirect: "manual",
+          signal,
+          timeoutMs: 15000,
+        });
+        cookie = mergeCookies(cookie, jr.setCookies);
+        const loc = jr.headers.get("location");
+        if (loc && jr.status >= 300 && jr.status < 400) {
+          cur = new URL(loc, cur).href;
+        } else {
+          // 有些跳转页是 HTML meta refresh / script location.href，做一层兜底解析
+          const meta = /http-equiv=["']refresh["'][^>]*url=([^"'>]+)/i.exec(jr.text) || /location(?:\.href)?\s*=\s*["']([^"']+)["']/.exec(jr.text);
+          cur = meta ? new URL(decodeHtml(meta[1]), cur).href : "";
+        }
+      }
+    } catch {
+      // 单个跳转失败不致命，后面 bot-info 会再校验
+    }
+  }
+
+  const uid = cookieValue(cookie, "_uid") || cookieValue(cookie, "UID") || "";
+  return { cookie, uid, passwordEnc: passEncrypt(password) };
+}
+
+/**
+ * 校验 Cookie 是否仍有效，并从 bot-info 拿 bot 元数据
+ */
+async function checkBotSession(cookie, botId, signal) {
+  const r = await reqText(`${BOT_INFO_URL}?app_id=${DEFAULT_APP_ID}&bot_id=${encodeURIComponent(botId)}`, {
+    headers: { Cookie: cookie, Referer: `${BOT_INDEX_URL}?app_id=${DEFAULT_APP_ID}&bot_id=${encodeURIComponent(botId)}` },
+    signal,
+    timeoutMs: 15000,
+  });
+  cookie = mergeCookies(cookie, r.setCookies);
+  if (r.status !== 200) return { ok: false, cookie, status: r.status, reason: `bot-info HTTP ${r.status}` };
+  try {
+    const j = JSON.parse(r.text);
+    const uid = cookieValue(cookie, "_uid") || cookieValue(cookie, "UID") || "";
+    const botName = j?.data?.botInfo?.data?.name || j?.data?.botName || "";
+    const botIcon = j?.data?.botInfo?.data?.icon_url || j?.data?.userPicture || "";
+    const ok = j.result === 1 && Boolean(uid);
+    return { ok, cookie, uid, botName, botIcon, status: r.status };
+  } catch {
+    return { ok: false, cookie, status: r.status, reason: "bot-info 返回非 JSON（登录态可能失效）" };
+  }
+}
+
+/**
+ * 获取 bot/index 会话参数（cozeEnc、conversationId、userId、personId、courseId、clazzId）
+ */
+async function fetchBotPage(cookie, botId, courseId = "", clazzId = "", signal) {
+  const qs = new URLSearchParams({ app_id: DEFAULT_APP_ID, bot_id: botId });
+  if (courseId) qs.set("courseid", courseId);
+  if (clazzId) qs.set("clazzid", clazzId);
+  const r = await reqText(`${BOT_INDEX_URL}?${qs}`, { headers: { Cookie: cookie }, signal, timeoutMs: 15000 });
+  cookie = mergeCookies(cookie, r.setCookies);
+  if (r.status !== 200) throw new Error(`获取萤火虫页面失败 HTTP ${r.status}`);
+
+  const hidden = (id) => {
+    const m = new RegExp(`<input[^>]*id=["']${id}["'][^>]*>`, "i").exec(r.text)?.[0] || "";
+    const vm = /value=["']([^"']*)["']/i.exec(m);
+    return decodeHtml(vm ? vm[1] : "");
+  };
+  const jsVar = (name) => {
+    const m = new RegExp(`${name}\\s*[:=]\\s*["']([^"']*)["']`).exec(r.text);
+    return m ? decodeHtml(m[1]) : "";
+  };
+
+  let customVars = {};
+  try {
+    customVars = JSON.parse(hidden("custom_variables") || jsVar("custom_variables") || "{}");
+  } catch {
+    customVars = {};
+  }
+
+  const cozeEnc = hidden("cozeEnc") || jsVar("cozeEnc");
+  const userId = hidden("userId") || cookieValue(cookie, "_uid") || jsVar("userId");
+  const personId = hidden("personId") || jsVar("personId");
+  const convId = hidden("conversationId") || jsVar("conversationId");
+  if (!cozeEnc || !userId) throw signedInError("萤火虫会话参数缺失（cozeEnc/userId 为空），登录态无效");
+
+  return {
+    cookie,
+    cozeEnc,
+    userId,
+    personId,
+    courseId: hidden("courseId") || courseId,
+    clazzId: hidden("clazzId") || clazzId,
+    courseName: customVars.courseName || "",
+    studentName: customVars.studentName || "",
+    initConversationId: convId,
+  };
+}
+
+/**
+ * 自动从 /visit/courses 找一个课程，补 courseName（失败不阻塞）
+ */
+async function discoverCourse(cookie, signal) {
+  try {
+    const r = await reqText(VISIT_COURSES_URL, { headers: { Cookie: cookie }, signal, timeoutMs: 8000 });
+    const html = r.text;
+    const m = /href=['"]\/visit\/stucoursemiddle\?courseid=(\d+)&clazzid=(\d+)[^'"]*['"][^>]*title=['"]([^'"]+)['"]/i.exec(html)
+      || /title=['"]([^'"]+)['"][^>]*href=['"]\/visit\/stucoursemiddle\?courseid=(\d+)&clazzid=(\d+)/i.exec(html);
+    if (!m) return null;
+    if (/stucoursemiddle/.test(m[0].slice(0, m[0].indexOf(m[1])))) {
+      return { courseId: m[1], clazzId: m[2], courseName: decodeHtml(m[3]) };
+    }
+    return { courseId: m[2], clazzId: m[3], courseName: decodeHtml(m[1]) };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * 建立完整萤火虫会话
+ * mode: { source: "password", username, passwordEnc } | { source: "cookie" }
+ */
+async function establishSession(opts, botId, signal) {
+  const bId = botId || DEFAULT_BOT_ID;
+  let cookie = opts.cookie || "";
+
+  if (opts.source === "password") {
+    const plainPass = passDecrypt(opts.passwordEnc);
+    const lr = await loginPasswordRaw(opts.username, plainPass, signal);
+    cookie = lr.cookie;
+  } else if (!cookie) {
+    throw new Error("缺少 Cookie");
+  }
+
+  // 校验 bot-info 并尝试跟进可能刷新的 Cookie
+  const chk = await checkBotSession(cookie, bId, signal);
+  cookie = chk.cookie;
+  if (!chk.ok) {
+    throw signedInError(`学习通 Cookie 已失效或无权访问该机器人（${chk.reason || "bot-info 未通过"}）`);
+  }
+
+  const bp = await fetchBotPage(cookie, bId, opts.courseId || "", opts.clazzId || "", signal);
+  cookie = bp.cookie;
+
+  // courseName / studentName 可为空：仅用页面或显式传入的值，不自动兜底抓取课程名
+  const courseId = bp.courseId || opts.courseId || "";
+  const clazzId = bp.clazzId || opts.clazzId || "";
+  const courseName = opts.courseName ?? bp.courseName ?? "";
+  const studentName = opts.studentName ?? bp.studentName ?? "";
+
+  const uid = bp.userId || chk.uid || cookieValue(cookie, "_uid");
+  return {
+    cookie,
+    cozeEnc: bp.cozeEnc,
+    userId: uid,
+    personId: bp.personId || "",
+    courseId,
+    clazzId,
+    courseName,
+    studentName,
+    botId: bId,
+    botName: chk.botName || "萤火虫",
+    botIcon: chk.botIcon || "",
+    loginAt: Date.now(),
+  };
+}
+
+function sessionToAuthBody(sess, opts) {
+  const isPwd = opts.source === "password";
+  const meta = {
+    source: opts.source,
+    botId: sess.botId,
+    cozeEnc: sess.cozeEnc,
+    userId: sess.userId,
+    personId: sess.personId,
+    courseId: sess.courseId,
+    clazzId: sess.clazzId,
+    courseName: sess.courseName,
+    studentName: sess.studentName,
+    botName: sess.botName,
+    loginAt: sess.loginAt,
+    displayName: opts.displayName || `${sess.studentName || sess.userId}（学习通萤火虫）`,
+  };
+  if (isPwd) {
+    meta.username = opts.username;
+    meta.passwordEnc = opts.passwordEnc;
+  }
+  return {
+    type: "oauth",
+    access: sess.cookie,
+    refresh: isPwd ? opts.passwordEnc : sess.cookie.slice(0, 64),
+    expires: Date.now() + SESSION_TTL_MS,
+    accountId: meta.displayName,
+    uid: String(sess.userId || ""),
+    metadata: meta,
+  };
+}
+
+function sessionOptsFromAuth(auth) {
+  const m = auth?.metadata || {};
+  if (m.source === "password" && m.username && m.passwordEnc) {
+    return {
+      source: "password",
+      username: m.username,
+      passwordEnc: m.passwordEnc,
+      courseId: m.courseId || "",
+      clazzId: m.clazzId || "",
+    };
+  }
+  return { source: "cookie", cookie: auth?.access || "" };
+}
+
+// ---------------------------------------------------------------------------
+// 多轮对话上下文与萤火虫 SSE 解析
+// ---------------------------------------------------------------------------
+
+function textOfContent(c) {
+  if (typeof c === "string") return c;
+  if (Array.isArray(c)) return c.map((x) => (typeof x === "string" ? x : x?.text || "")).join("");
+  return c == null ? "" : String(c);
+}
+
+function buildQuestion(messages, keepHistory) {
+  const norm = (Array.isArray(messages) ? messages : [])
+    .filter((m) => m && typeof m === "object")
+    .map((m) => ({ role: String(m.role || "user"), content: textOfContent(m.content).trim() }))
+    .filter((m) => m.content);
+
+  if (!keepHistory) {
+    const lastUser = [...norm].reverse().find((m) => m.role === "user");
+    return lastUser ? lastUser.content : norm[norm.length - 1]?.content || "";
+  }
+
+  // 只保留 user/assistant 作为历史；system 指令融进前缀
+  const system = norm.filter((m) => m.role === "system").map((m) => m.content).join("\n");
+  const turns = norm.filter((m) => m.role === "user" || m.role === "assistant");
+  if (turns.length === 0) return system;
+
+  const recent = turns.slice(-10);
+  let historyText = recent.map((m) => `${m.role === "user" ? "用户" : "助手"}：${m.content}`).join("\n");
+  while (historyText.length > 8000 && recent.length > 2) {
+    recent.shift();
+    recent.shift();
+    historyText = recent.map((m) => `${m.role === "user" ? "用户" : "助手"}：${m.content}`).join("\n");
+  }
+
+  // 若只有一条用户消息且无 system，直接发原文最贴近原生体验
+  if (recent.length === 1 && recent[0].role === "user" && !system) return recent[0].content;
+
+  const parts = [];
+  if (system) parts.push(`【要求】${system}`);
+  if (historyText) parts.push(`【对话记录】\n${historyText}`);
+  parts.push("请结合以上对话记录回答最后一条用户消息。");
+  return parts.join("\n\n");
+}
+
+/**
+ * 解析萤火虫 SSE 块（以 \n\n 分隔），产出 { type, content, chatId }
+ */
+function parseSseBlock(block) {
+  const lines = block.split("\n").map((l) => l.replace(/\r$/, ""));
+  for (const line of lines) {
+    if (!line.startsWith("data:")) continue;
+    const payload = line.slice(5).trimStart();
+    if (payload.startsWith(":server-heartbeat")) return { type: "heartbeat" };
+    if (payload.startsWith("server-current-chatid:")) {
+      return { type: "chatid", chatId: payload.slice("server-current-chatid:".length).trim() };
+    }
+    if (payload.startsWith("$_$")) {
+      try {
+        const obj = JSON.parse(payload.slice(3));
+        if (obj.type === "coreAnswer") return { type: "coreAnswer", content: obj.content || "", id: obj.id };
+        if (obj.type === "follow_up") return { type: "follow_up", content: obj.content || "" };
+        return { type: "other", obj };
+      } catch {
+        return { type: "other" };
+      }
+    }
+    if (payload.includes("权限验证失败") || payload.includes("登录") && payload.includes("失效")) {
+      return { type: "auth_error", content: payload };
+    }
+  }
+  return { type: "other" };
+}
+
+/**
+ * talk-v1 最小 Cookie：实测只需 _uid、_d、vc3 三个，且必须保留原始 URL 编码（vc3 内含 %2B 等）
+ * 若缺少其中任意一个（例如特殊 Cookie 来源），回退为完整 Cookie
+ */
+function minimalTalkCookie(cookie) {
+  const raw = (k) => RegExp(`(?:^|;\\s*)${k}=([^;]*)`).exec(String(cookie || ""))?.[1] || "";
+  const uid = raw("_uid");
+  const d = raw("_d");
+  const vc3 = raw("vc3");
+  if (uid && d && vc3) return `_uid=${uid}; _d=${d}; vc3=${vc3}`;
+  return String(cookie || "");
+}
+
+async function* streamUpstream({ session, botId, appId, question, signal }) {
+  // 最小 URL 参数：cozeEnc / botId / userId / appId（缺任一返回 400，其余参数实测非必需）
+  const qs = new URLSearchParams({
+    cozeEnc: session.cozeEnc,
+    botId,
+    userId: session.userId,
+    appId,
+  });
+  // 最小 body：JSON 数组，元素必须含 role + baseData；baseData 必须带全 userId / appId / botId
+  const msgBody = [
+    {
+      role: "user",
+      content: question,
+      baseData: {
+        userId: String(session.userId),
+        appId: String(appId),
+        botId: String(botId),
+      },
+    },
+  ];
+
+  const r = await fetch(`${BASE_URL}/bot/talk-v1?${qs}`, {
+    method: "POST",
+    headers: {
+      "User-Agent": UA,
+      Cookie: minimalTalkCookie(session.cookie),
+      "Content-Type": "application/json",
+      Accept: "text/event-stream",
+    },
+    body: JSON.stringify(msgBody),
+    signal,
+  });
+
+  if (r.status === 401 || r.status === 403 || r.status === 429) {
+    try { await r.body?.cancel(); } catch {}
+    return { authFailed: true, status: r.status };
+  }
+  if (!r.ok || !r.body) {
+    const txt = await r.text().catch(() => "");
+    yield { type: "http_error", status: r.status, detail: txt.slice(0, 300) };
+    return { authFailed: false, status: r.status };
+  }
+
+  const reader = r.body.getReader();
+  const decoder = new TextDecoder("utf-8");
+  let buf = "";
+  let gotAnswer = false;
+  let authFailedInStream = false;
+
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      buf += decoder.decode(value, { stream: true });
+      let idx;
+      while ((idx = buf.indexOf("\n\n")) >= 0) {
+        const block = buf.slice(0, idx);
+        buf = buf.slice(idx + 2);
+        const ev = parseSseBlock(block);
+        if (ev.type === "coreAnswer") {
+          if (ev.content) {
+            gotAnswer = true;
+            yield { type: "delta", content: ev.content };
+          }
+        } else if (ev.type === "follow_up") {
+          if (ev.content) yield { type: "follow_up", content: ev.content };
+        } else if (ev.type === "auth_error") {
+          authFailedInStream = true;
+        }
+      }
+    }
+    if (buf.trim()) {
+      const ev = parseSseBlock(buf);
+      if (ev.type === "coreAnswer" && ev.content) {
+        gotAnswer = true;
+        yield { type: "delta", content: ev.content };
+      }
+    }
+  } finally {
+    try { reader.releaseLock(); } catch {}
+  }
+
+  return {
+    authFailed: authFailedInStream || !gotAnswer,
+    status: r.status,
+    gotAnswer,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// 会话缓存（同一账号跨请求复用 Cookie，过期或失败自动重登）
+// ---------------------------------------------------------------------------
+
+function makeSessionCache() {
+  const cache = new Map(); // key -> { session, inflight }
+  return {
+    get(key) {
+      return cache.get(key)?.session || null;
+    },
+    async getFresh(key, fn, force = false) {
+      const entry = cache.get(key) || {};
+      if (!force && entry.session && Date.now() - entry.session.loginAt < SESSION_TTL_MS) {
+        return entry.session;
+      }
+      if (entry.inflight) return entry.inflight;
+      entry.inflight = (async () => {
+        try {
+          const s = await fn();
+          entry.session = s;
+          cache.set(key, entry);
+          return s;
+        } finally {
+          entry.inflight = null;
+        }
+      })();
+      cache.set(key, entry);
+      return entry.inflight;
+    },
+  };
+}
+
+function jsonError(message, status = 502, extraHeaders = {}, code) {
+  return new Response(
+    JSON.stringify({
+      error: {
+        message,
+        type: status === 401 ? "authentication_error" : "upstream_error",
+        ...(code ? { code } : {}),
+      },
+    }),
+    { status, headers: { "Content-Type": "application/json", ...extraHeaders } },
+  );
+}
+
+// ---------------------------------------------------------------------------
+// OpenAI 兼容转换
+// ---------------------------------------------------------------------------
+
+function openAIChunk(id, created, model, delta, finishReason = null) {
+  return {
+    id,
+    object: "chat.completion.chunk",
+    created,
+    model,
+    choices: [{ index: 0, delta, finish_reason: finishReason }],
+  };
+}
+
+function sseEncode(obj) {
+  return `data: ${JSON.stringify(obj)}\n\n`;
+}
+
+async function runUpstream(session, ctxInfo, body, signal) {
+  const question = buildQuestion(body.messages, ctxInfo.keepHistory);
+  if (!question) {
+    return { response: jsonError("messages 中没有可发送的内容", 400) };
+  }
+  const botId = ctxInfo.botId || session.botId || DEFAULT_BOT_ID;
+  const appId = DEFAULT_APP_ID;
+
+  // 首次请求；失败（鉴权类或流内权限失败）自动重登重试一次
+  for (let attempt = 0; attempt < 2; attempt++) {
+    if (attempt === 1) {
+      if (!ctxInfo.autoRenew) {
+        return { response: jsonError("萤火虫会话已失效且已关闭 auto_renew，请重新登录", 401) };
+      }
+      try {
+        session = await ctxInfo.renew(true);
+      } catch (e) {
+        if (ctxInfo.source === "password") {
+          return { response: jsonError(`自动续登录失败：${e.message}`, 401, { "X-Magpie-Sign-In": "kept" }) };
+        }
+        return { response: jsonError(`学习通 Cookie 已失效，请重新粘贴 Cookie 登录（${e.message}）`, 401, {}, "cookie_expired") };
+      }
+    }
+
+    const model = body.model || "firefly";
+    const stream = Boolean(body.stream);
+    const rid = "chatcmpl-" + crypto.randomUUID().replace(/-/g, "").slice(0, 24);
+    const created = Math.floor(Date.now() / 1000);
+    const includeFollows = ctxInfo.appendFollowUps;
+
+    // 非流式：先收集完整再判断是否要重试
+    if (!stream) {
+      let full = "";
+      const follows = [];
+      const gen = streamUpstream({ session, botId, appId, question, signal });
+      let last;
+      while (true) {
+        const n = await gen.next();
+        if (n.done) {
+          last = n.value || { authFailed: !full };
+          break;
+        }
+        if (n.value.type === "delta") full += n.value.content;
+        else if (n.value.type === "follow_up") follows.push(n.value.content);
+        else if (n.value.type === "http_error") {
+          return { response: jsonError(`萤火虫上游 HTTP ${n.value.status}：${n.value.detail}`, 502) };
+        }
+      }
+      if (last.authFailed && !full && attempt === 0) continue;
+      if (!full) return { response: jsonError("萤火虫未返回内容，请稍后重试", 502) };
+
+      let outContent = full;
+      if (includeFollows && follows.length) {
+        outContent += "\n\n---\n**推荐追问**：" + follows.slice(0, 3).map((f) => `「${f}」`).join("、");
+      }
+      return {
+        response: new Response(
+          JSON.stringify({
+            id: rid,
+            object: "chat.completion",
+            created,
+            model,
+            choices: [{ index: 0, message: { role: "assistant", content: outContent }, finish_reason: "stop" }],
+            usage: { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0 },
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        ),
+      };
+    }
+
+    // 流式：需要先看第一个有效块确认没有权限失败再发 200 SSE 头
+    const gen = streamUpstream({ session, botId, appId, question, signal });
+    const pending = [];
+    let first = null;
+    let retry = false;
+    let fatal = null;
+    while (true) {
+      const n = await gen.next();
+      if (n.done) {
+        const last = n.value || {};
+        if (pending.length === 0 && (last.authFailed || last.gotAnswer === false)) retry = true;
+        break;
+      }
+      if (n.value.type === "http_error") {
+        fatal = jsonError(`萤火虫上游 HTTP ${n.value.status}：${n.value.detail}`, 502);
+        break;
+      }
+      if (n.value.type === "delta") {
+        pending.push({ type: "delta", content: n.value.content });
+        first = pending[0];
+        break;
+      }
+    }
+
+    if (fatal) return { response: fatal };
+    if (retry && attempt === 0) {
+      try { await gen.return(); } catch {}
+      continue;
+    }
+    if (!first) return { response: jsonError("萤火虫返回空回复（会话可能已失效）", 502) };
+
+    const enc = new TextEncoder();
+    const readable = new ReadableStream({
+      async start(controller) {
+        const push = (obj) => controller.enqueue(enc.encode(sseEncode(obj)));
+        try {
+          push(openAIChunk(rid, created, model, { role: "assistant", content: "" }));
+          const allFollows = [];
+          // 先吐出已预读的部分（若全量预读则在循环里继续迭代）
+          push(openAIChunk(rid, created, model, { content: first.content }));
+          for (const rest of pending.slice(1)) {
+            if (rest.type === "delta") push(openAIChunk(rid, created, model, { content: rest.content }));
+          }
+          // 继续迭代 gen 的剩余部分（注意第一个 delta 是从 gen 里 next 出来的，gen 还没结束）
+          while (true) {
+            const n = await gen.next();
+            if (n.done) break;
+            if (n.value.type === "delta" && n.value.content) {
+              push(openAIChunk(rid, created, model, { content: n.value.content }));
+            } else if (n.value.type === "follow_up" && n.value.content) {
+              allFollows.push(n.value.content);
+            }
+          }
+          if (includeFollows && allFollows.length) {
+            const suffix = "\n\n---\n**推荐追问**：" + allFollows.slice(0, 3).map((f) => `「${f}」`).join("、");
+            push(openAIChunk(rid, created, model, { content: suffix }));
+          }
+          push(openAIChunk(rid, created, model, {}, "stop"));
+          controller.enqueue(enc.encode("data: [DONE]\n\n"));
+        } catch (e) {
+          if (!signal?.aborted) {
+            push({ error: { message: `流式中断：${e.message}`, type: "upstream_error" } });
+          }
+        } finally {
+          try { controller.close(); } catch {}
+        }
+      },
+      async cancel() {
+        try { await gen.return(); } catch {}
+      },
+    });
+
+    return {
+      response: new Response(readable, {
+        status: 200,
+        headers: {
+          "Content-Type": "text/event-stream; charset=utf-8",
+          "Cache-Control": "no-cache",
+          Connection: "keep-alive",
+        },
+      }),
+    };
+  }
+
+  return { response: jsonError("自动续登录后仍无法通过萤火虫校验，请检查账号状态或稍后重试", 502, { "X-Magpie-Sign-In": "kept" }) };
+}
+
+// ---------------------------------------------------------------------------
+// 插件入口
+// ---------------------------------------------------------------------------
+
+export const ChaoxingFireflyPlugin = async (ctx) => {
+  const cache = makeSessionCache();
+
+  const saveSessionToStore = async (sess, opts) => {
+    if (!ctx?.client?.auth?.set) return;
+    try {
+      await ctx.client.auth.set({ path: { id: PROVIDER }, body: sessionToAuthBody(sess, opts) });
+    } catch {
+      // 内存缓存仍生效；写盘失败不影响当前请求
+    }
+  };
+
+  const staticModels = () => ({
+    firefly: {
+      id: "firefly",
+      name: "豆包 Seed 2.0 mini",
+      attachment: false,
+      reasoning: false,
+      tool_call: false,
+      temperature: true,
+      release_date: "2026-12-30",
+      modalities: { input: ["text"], output: ["text"] },
+      limit: { context: 32768, output: 8192 },
+    },
+  });
+  let liveNameCache = { botId: "", name: "", at: 0 };
+
+  return {
+    config(cfg) {
+      cfg.provider ??= {};
+      const was = cfg.provider[PROVIDER] ?? {};
+      cfg.provider[PROVIDER] = {
+        npm: "@ai-sdk/openai-compatible",
+        api: BASE_URL,
+        ...was,
+        name: "学习通萤火虫对话AI",
+        models: {
+          ...staticModels(),
+          ...(was.models ?? {}),
+          firefly: { ...staticModels().firefly, ...(was.models?.firefly ?? {}), name: "豆包 Seed 2.0 mini" },
+        },
+      };
+    },
+
+    auth: {
+      provider: PROVIDER,
+      icon: ICON,
+      maxConcurrency: 4,
+      keepAlive: true,
+      refreshLead: REFRESH_LEAD_MS,
+      options: [
+        {
+          key: "auto_renew",
+          label: "自动续登录态",
+          labels: { zh: "自动续登录态", en: "Auto renew session" },
+          description: "请求遇到登录态失效时自动用账号密码（或现有 Cookie）重新登录并重试",
+          descriptions: { zh: "请求遇到登录态失效时自动用账号密码（或现有 Cookie）重新登录并重试", en: "Automatically re-login and retry when session expires" },
+          default: true,
+        },
+        {
+          key: "keep_history",
+          label: "多轮对话上下文",
+          description: "将最近对话历史拼入问题（关闭则每次只发当前问题）",
+          default: true,
+        },
+        {
+          key: "append_follow_ups",
+          label: "附带推荐追问",
+          description: "在回复末尾附上萤火虫推荐的追问建议",
+          default: false,
+        },
+      ],
+      methods: [
+        {
+          type: "oauth",
+          label: "账号密码登录（自动续期）",
+          prompts: [
+            {
+              type: "text",
+              key: "username",
+              message: "学习通手机号 / 学号 / 账号",
+              placeholder: "例如 13800138000",
+              validate: (v) => (String(v || "").trim() ? undefined : "账号不能为空"),
+            },
+            {
+              type: "password",
+              key: "password",
+              message: "学习通密码（本地加密存储，用于自动续登录态）",
+              validate: (v) => (String(v || "") ? undefined : "密码不能为空"),
+            },
+            {
+              type: "text",
+              key: "botId",
+              message: "萤火虫机器人 bot_id（可选，留空默认「题目讲解助手」）",
+              placeholder: DEFAULT_BOT_ID,
+            },
+          ],
+          authorize: async (inputs = {}) => {
+            const username = String(inputs.username || "").trim();
+            const password = String(inputs.password || "");
+            const botId = String(inputs.botId || "").trim() || DEFAULT_BOT_ID;
+            if (!username || !password) {
+              return { type: "failed", error: "账号和密码不能为空" };
+            }
+            // 登录时先预登录一次，让用户立刻知道密码对不对
+            try {
+              await loginPasswordRaw(username, password);
+            } catch (e) {
+              return { type: "failed", error: e.message };
+            }
+            return {
+              url: "",
+              method: "auto",
+              opened: true,
+              instructions: "账号密码验证已通过，正在建立萤火虫会话…",
+              callback: async () => {
+                try {
+                  const passwordEnc = passEncrypt(password);
+                  const opts = { source: "password", username, passwordEnc, displayName: `${username}` };
+                  const sess = await establishSession(opts, botId);
+                  sess.displayName = `${sess.studentName || username}`;
+                  return {
+                    ...sessionToAuthBody(sess, { ...opts, displayName: sess.displayName }),
+                    type: "success",
+                  };
+                } catch (e) {
+                  return { type: "failed", error: e.message || String(e) };
+                }
+              },
+            };
+          },
+        },
+        {
+          type: "oauth",
+          label: "粘贴网页 Cookie 登录（备用）",
+          prompts: [
+            {
+              type: "text",
+              key: "cookie",
+              message: "学习通 Cookie（从浏览器 F12 复制 document.cookie）",
+              placeholder: "fid=5046; _uid=...; vc3=...; ...",
+              validate: (v) => {
+                const s = String(v || "");
+                return s.includes("=") && (s.includes("_uid") || s.includes("UID") || s.includes("vc3"))
+                  ? undefined
+                  : "请粘贴完整的学习通 Cookie（需包含 _uid / vc3）";
+              },
+            },
+            {
+              type: "text",
+              key: "botId",
+              message: "萤火虫机器人 bot_id（可选，留空默认「题目讲解助手」）",
+              placeholder: DEFAULT_BOT_ID,
+            },
+          ],
+          authorize: async (inputs = {}) => {
+            let cookie = String(inputs.cookie || "").trim();
+            const botId = String(inputs.botId || "").trim() || DEFAULT_BOT_ID;
+            return {
+              url: "",
+              method: "auto",
+              opened: true,
+              instructions: "正在校验 Cookie 并建立萤火虫会话…",
+              callback: async () => {
+                try {
+                  const opts = { source: "cookie", cookie };
+                  const sess = await establishSession(opts, botId);
+                  return {
+                    ...sessionToAuthBody(sess, opts),
+                    type: "success",
+                  };
+                } catch (e) {
+                  return { type: "failed", error: e.message || String(e) };
+                }
+              },
+            };
+          },
+        },
+      ],
+
+      /**
+       * Magpie 原生自动续期钩子：定时 / 到期前自动调用，带串行锁与跨进程锁
+       */
+      refresh: async (auth, provider) => {
+        const opts = sessionOptsFromAuth(auth);
+        const botId = auth?.metadata?.botId || DEFAULT_BOT_ID;
+        try {
+          const sess = await establishSession(opts, botId);
+          const mergedMeta = {
+            ...(auth.metadata || {}),
+            botId: sess.botId,
+            cozeEnc: sess.cozeEnc,
+            userId: sess.userId,
+            personId: sess.personId,
+            courseId: sess.courseId,
+            clazzId: sess.clazzId,
+            courseName: sess.courseName,
+            studentName: sess.studentName,
+            botName: sess.botName,
+            loginAt: sess.loginAt,
+            displayName: opts.username || auth.metadata?.username || auth.accountId || `${sess.userId}`,
+          };
+          return {
+            access: sess.cookie,
+            refresh: auth.refresh || (opts.source === "password" ? opts.passwordEnc : undefined),
+            expires: Date.now() + SESSION_TTL_MS,
+            accountId: mergedMeta.displayName,
+            uid: String(sess.userId || ""),
+            metadata: mergedMeta,
+          };
+        } catch (e) {
+          if (e?.signIn === "expired" || opts.source === "cookie") {
+            throw signedInError(e.message || String(e));
+          }
+          throw e; // 网络抖动：交给 Magpie 保留登录态稍后重试
+        }
+      },
+
+      async usage(getAuth) {
+        try {
+          const auth = await getAuth();
+          if (!auth) return { notRead: true };
+          const m = auth.metadata || {};
+          const sourceText = m.source === "password" ? "（自动续期）" : "Cookie";
+          const loginAt = m.loginAt ? new Date(m.loginAt) : null;
+          const agoMin = loginAt ? Math.max(0, Math.round((Date.now() - loginAt.getTime()) / 60000)) : null;
+          return {
+            kind: "balance",
+            renew: m.source === "password" ? "auto" : "off",
+            plan: "豆包 Seed 2.0 mini",
+            user: `${m.username || (/^\d{5,}$/.test(String(auth.accountId || "")) ? String(auth.accountId) : "") || m.userId || ""}${m.source === "password" ? sourceText : " · " + sourceText}`,
+            balance: m.source === "password" ? "自动续登录已开启" : "Cookie 会话",
+            balanceText:
+              m.source === "password"
+                ? `自动续登录已开启${agoMin !== null ? ` · 上次登录 ${agoMin} 分钟前` : ""}`
+                : `Cookie 登录（无密码时到期需重粘 Cookie）`,
+          };
+        } catch (e) {
+          return { notRead: true, error: String(e?.message || e) };
+        }
+      },
+
+      loader: async (getAuth) => {
+        return {
+          baseURL: BASE_URL,
+          apiKey: "chaoxing-firefly",
+          headers: {},
+          fetch: async (input, init = {}) => {
+            const url = typeof input === "string" ? input : input instanceof URL ? input.href : input?.url || "";
+            if (!url.includes("/chat/completions") && !url.endsWith("/completions")) {
+              return fetch(input, init);
+            }
+
+            const auth = await getAuth();
+            if (!auth) {
+              return jsonError("尚未登录萤火虫，请先执行 magpie plugin login chaoxing-firefly", 401);
+            }
+
+            let body = {};
+            try {
+              body = typeof init.body === "string" ? JSON.parse(init.body) : init.body || {};
+            } catch {
+              return jsonError("请求 body 不是合法 JSON", 400);
+            }
+
+            const optVal = (k, dflt) => {
+              try {
+                const v = ctx?.magpie?.option?.(PROVIDER, k);
+                return typeof v === "boolean" ? v : dflt;
+              } catch {
+                return dflt;
+              }
+            };
+            const autoRenew = optVal("auto_renew", true);
+            const keepHistory = optVal("keep_history", true);
+            const appendFollowUps = optVal("append_follow_ups", false);
+            const botId = auth.metadata?.botId || DEFAULT_BOT_ID;
+            const opts = sessionOptsFromAuth(auth);
+            const cacheKey = `${opts.source}:${opts.username || String(auth.access || "").slice(0, 32)}:${botId}`;
+
+            const renew = async (force) => {
+              return cache.getFresh(
+                cacheKey,
+                async () => {
+                  const freshAuth = (await getAuth()) || auth;
+                  const curOpts = sessionOptsFromAuth(freshAuth);
+                  curOpts.cookie = force && curOpts.source === "cookie" ? freshAuth.access : curOpts.cookie;
+                  curOpts.courseId = opts.courseId;
+                  curOpts.clazzId = opts.clazzId;
+                  const sess = await establishSession(curOpts, botId);
+                  await saveSessionToStore(sess, { ...curOpts, displayName: freshAuth.metadata?.displayName });
+                  return sess;
+                },
+                force,
+              );
+            };
+
+            // 先确保有一个可用会话
+            let session = cache.get(cacheKey);
+            if (!session || Date.now() - session.loginAt >= SESSION_TTL_MS) {
+              try {
+                session = await renew(false);
+              } catch (e) {
+                if (opts.source === "password") {
+                  return jsonError(`自动登录失败：${e.message}`, 401, { "X-Magpie-Sign-In": "kept" });
+                }
+                // Cookie 模式且已有会话 Cookie，先用旧 Cookie 拼一把（交给上游失败重试）
+                if (!session) {
+                  session = await cache.getFresh(
+                    cacheKey,
+                    async () => ({
+                      cookie: auth.access,
+                      cozeEnc: auth.metadata?.cozeEnc || "",
+                      userId: auth.metadata?.userId || cookieValue(auth.access, "_uid"),
+                      personId: auth.metadata?.personId || "",
+                      courseId: auth.metadata?.courseId || "",
+                      clazzId: auth.metadata?.clazzId || "",
+                      courseName: auth.metadata?.courseName || "",
+                      studentName: auth.metadata?.studentName || "",
+                      botId,
+                      botName: auth.metadata?.botName || "萤火虫",
+                      loginAt: Date.now(),
+                    }),
+                    true,
+                  );
+                }
+              }
+            }
+
+            const signal = init.signal || undefined;
+            const { response } = await runUpstream(
+              session,
+              { botId, autoRenew, keepHistory, appendFollowUps, source: opts.source, renew },
+              body,
+              signal,
+            );
+            return response;
+          },
+        };
+      },
+    },
+
+    provider: {
+      id: PROVIDER,
+      async models(_provider, { auth } = {}) {
+        if (!auth) return staticModels();
+        const botId = auth.metadata?.botId || DEFAULT_BOT_ID;
+        if (auth.metadata?.botName) {
+          return staticModels();
+        }
+        if (liveNameCache.botId === botId && Date.now() - liveNameCache.at < 5 * 60 * 1000) {
+          return staticModels();
+        }
+        try {
+          const chk = await checkBotSession(auth.access || "", botId);
+          if (chk.ok && chk.botName) {
+            liveNameCache = { botId, name: chk.botName, at: Date.now() };
+            return staticModels();
+          }
+        } catch {}
+        return staticModels();
+      },
+    },
+
+  };
+};
+
+export default ChaoxingFireflyPlugin;
